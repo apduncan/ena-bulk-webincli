@@ -41,6 +41,12 @@ None), ``outcome``, ``start`` and ``end`` (``time.time()`` floats),
 appeared anywhere in argv), ``killed`` (present and true if it was
 stopped by SIGTERM), ``count`` (``flaky`` only: this run's number).
 Processes killed with SIGKILL write no record.
+
+Like the real jar, a successful submit records the manifest's checksum
+in ``<outputDir>/submit.json``; submitting the same manifest again into
+the same output directory prints "Nothing to submit..." and exits 0
+(which ``WebinCliTask`` reports as FAILED). Use a fresh output
+directory per run, or the scenario option ``ignore_submit_json``.
 """
 
 import json
@@ -126,6 +132,8 @@ class FakeWebin:
     ) -> Path:
         """Write a minimal valid reads manifest called ``<name>.txt``.
 
+        Any ``/`` in ``name`` becomes ``_`` in the file name only.
+
         Args:
             directory: Where to write it (created if needed).
             name: The manifest NAME, which selects the scenario.
@@ -146,9 +154,24 @@ class FakeWebin:
             **fields,
         }
         directory.mkdir(parents=True, exist_ok=True)
-        path = directory / f"{name}.txt"
+        # "/" cannot be part of a file name; the NAME inside is unchanged
+        path = directory / f"{name.replace('/', '_')}.txt"
         path.write_text("".join(f"{k}\t{v}\n" for k, v in values.items()))
         return path
+
+    @staticmethod
+    def wait_for_file(path: Path, timeout: float = 10.0) -> str:
+        """Wait until a file the fake writes atomically exists.
+
+        Returns:
+            Its contents.
+        """
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            if path.is_file():
+                return path.read_text()
+            time.sleep(0.01)
+        raise TimeoutError(f"{path} did not appear")
 
     def wait_started(self, output_dir: Path, timeout: float = 10.0) -> int:
         """Wait until the fake has started acting in ``output_dir``.
@@ -160,13 +183,7 @@ class FakeWebin:
         Returns:
             The pid of the fake process.
         """
-        marker = output_dir / ".fake-started"
-        deadline = time.monotonic() + timeout
-        while time.monotonic() < deadline:
-            if marker.is_file() and marker.read_text():
-                return int(marker.read_text())
-            time.sleep(0.01)
-        raise TimeoutError(f"fake Webin-CLI did not start in {output_dir}")
+        return int(self.wait_for_file(output_dir / ".fake-started", timeout))
 
 
 @pytest.fixture

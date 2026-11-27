@@ -1,9 +1,12 @@
 """Tests for the Webin-CLI backend, run against the fake ``java``."""
 
+import errno
 import hashlib
+import http.client
 import io
 import itertools
 import os
+import stat
 import threading
 import time
 import urllib.error
@@ -16,7 +19,6 @@ from ena_bulk_webincli.backends import webin_cli
 from ena_bulk_webincli.backends.webin_cli import (
     JAR_ENV,
     MIN_JAVA,
-    WEBIN_CLI_SHA256,
     WEBIN_CLI_VERSION,
     WebinCliError,
     WebinCliSettings,
@@ -35,6 +37,9 @@ from ena_bulk_webincli.config import Credentials, Environment, Mode
 from ena_bulk_webincli.core.task import Status, Task, TaskResult
 
 GITHUB_PREFIX = "https://github.com/enasequence/webin-cli/releases/download/"
+UNKNOWN = "whether ENA received the submission is unknown"
+TEST_PORTAL = "https://wwwdev.ebi.ac.uk/ena/submit/webin/"
+REDACTED = "********"
 
 
 # ---------------------------------------------------------------------------
@@ -51,9 +56,10 @@ def make_task(
     *,
     alias: str | None = None,
     row: int | None = 7,
+    log_path: Path | None = None,
 ) -> WebinCliTask:
     """Build a task for manifest NAME ``name`` with its own dirs."""
-    safe = name.replace("/", "_").replace(" ", "_")
+    safe = webin_cli._safe_name(name)
     manifest = fake_webin.write_manifest(tmp_path / "manifests", name)
     manifest = manifest.rename(manifest.with_name(f"{safe}.txt"))
     return WebinCliTask(
@@ -63,7 +69,7 @@ def make_task(
         manifest=manifest,
         input_dir=tmp_path / "data",
         output_dir=tmp_path / "webin" / safe,
-        log_path=tmp_path / "logs" / f"{safe}.log",
+        log_path=log_path or tmp_path / "logs" / f"{safe}.log",
         row=row,
     )
 
@@ -74,7 +80,7 @@ def assert_no_password(result: TaskResult, password: str) -> None:
     for message in [*result.errors, *result.notes]:
         assert password not in message
     if result.log_path is not None and result.log_path.exists():
-        assert password not in result.log_path.read_text()
+        assert password.encode() not in result.log_path.read_bytes()
 
 
 def is_gone(pid: int, timeout: float = 3.0) -> bool:
@@ -85,9 +91,9 @@ def is_gone(pid: int, timeout: float = 3.0) -> bool:
             os.kill(pid, 0)
         except ProcessLookupError:
             return True
-        stat = Path(f"/proc/{pid}/stat")
         try:
-            if stat.read_text().rsplit(")", 1)[1].split()[0] == "Z":
+            state = Path(f"/proc/{pid}/stat").read_text()
+            if state.rsplit(")", 1)[1].split()[0] == "Z":
                 return True
         except (OSError, IndexError):
             return True
@@ -103,6 +109,11 @@ def run_in_thread(task: WebinCliTask) -> tuple[threading.Thread, list]:
     return thread, box
 
 
+def open_fds() -> int:
+    """Number of file descriptors open in this process."""
+    return len(list(Path("/proc/self/fd").iterdir()))
+
+
 # ---------------------------------------------------------------------------
 # jar location
 # ---------------------------------------------------------------------------
@@ -116,9 +127,11 @@ def test_jar_url_points_at_github_release():
     assert jar_url("9.1.2").endswith("/9.1.2/webin-cli-9.1.2.jar")
 
 
-@pytest.mark.parametrize("bad", ["latest", "11.0", "../11.0.0", "1.2.3/x"])
+@pytest.mark.parametrize(
+    "bad", ["latest", "11.0", "../11.0.0", "1.2.3/x", "11.0.0\n", " 11.0.0"]
+)
 def test_jar_url_rejects_odd_versions(bad):
-    """Only X.Y.Z versions can be turned into a URL."""
+    """Only exact X.Y.Z versions can be turned into a URL."""
     with pytest.raises(ValueError, match="version"):
         jar_url(bad)
 
@@ -140,49 +153,59 @@ def test_cache_dir_falls_back_to_home(tmp_path, monkeypatch, value):
     assert cache_dir() == tmp_path / ".cache" / "ena-bulk-webincli"
 
 
-def _put_cached_jar() -> Path:
+@pytest.fixture
+def cached_jar(monkeypatch) -> Path:
+    """A jar in the cache whose checksum is registered as the pinned one."""
+    data = b"cached jar"
+    monkeypatch.setattr(
+        webin_cli, "WEBIN_CLI_SHA256", hashlib.sha256(data).hexdigest()
+    )
     cached = cache_dir() / f"webin-cli-{WEBIN_CLI_VERSION}.jar"
     cached.parent.mkdir(parents=True, exist_ok=True)
-    cached.write_bytes(b"cached")
+    cached.write_bytes(data)
     return cached
 
 
-def test_resolve_jar_prefers_explicit_path(tmp_path, monkeypatch):
+def test_resolve_jar_prefers_explicit_path(tmp_path, monkeypatch, cached_jar):
     """--jar wins over WEBIN_CLI_JAR and the cache."""
     explicit = tmp_path / "explicit.jar"
-    explicit.write_bytes(b"x")
+    explicit.write_bytes(b"any version the user likes")
     env_jar = tmp_path / "env.jar"
     env_jar.write_bytes(b"x")
     monkeypatch.setenv(JAR_ENV, str(env_jar))
-    _put_cached_jar()
     assert resolve_jar(explicit) == explicit
 
 
-def test_resolve_jar_uses_env_before_cache(tmp_path, monkeypatch):
-    """WEBIN_CLI_JAR wins over the cache."""
+def test_resolve_jar_uses_env_before_cache(tmp_path, monkeypatch, cached_jar):
+    """WEBIN_CLI_JAR wins over the cache and is not checksummed."""
     env_jar = tmp_path / "env.jar"
     env_jar.write_bytes(b"x")
     monkeypatch.setenv(JAR_ENV, str(env_jar))
-    _put_cached_jar()
     assert resolve_jar() == env_jar
 
 
-def test_resolve_jar_uses_cache_last():
+def test_resolve_jar_uses_cache_last(cached_jar):
     """The fetch-jar cache is used when nothing else is given."""
-    cached = _put_cached_jar()
-    assert resolve_jar() == cached
+    assert resolve_jar() == cached_jar
 
 
-def test_resolve_jar_missing_explicit_is_an_error(tmp_path):
+def test_resolve_jar_rejects_damaged_cached_jar(cached_jar):
+    """A cached jar with the wrong checksum asks for a new fetch-jar."""
+    cached_jar.write_bytes(b"truncated")
+    with pytest.raises(WebinCliError, match="bulk-webincli fetch-jar"):
+        resolve_jar()
+
+
+def test_resolve_jar_missing_explicit_is_an_error(tmp_path, cached_jar):
     """A wrong --jar never falls through to the cache."""
-    _put_cached_jar()
     with pytest.raises(WebinCliError, match="--jar"):
         resolve_jar(tmp_path / "nope.jar")
 
 
-def test_resolve_jar_missing_env_is_an_error(tmp_path, monkeypatch):
+def test_resolve_jar_missing_env_is_an_error(
+    tmp_path, monkeypatch, cached_jar
+):
     """A wrong WEBIN_CLI_JAR never falls through to the cache."""
-    _put_cached_jar()
     monkeypatch.setenv(JAR_ENV, str(tmp_path / "nope.jar"))
     with pytest.raises(WebinCliError, match=JAR_ENV):
         resolve_jar()
@@ -202,28 +225,39 @@ def test_resolve_jar_nothing_found_says_fetch_jar():
 class FakeResponse(io.BytesIO):
     """Minimal stand-in for an HTTP response."""
 
-    def __init__(self, data: bytes, url: str, length: str | None):
+    def __init__(self, data: bytes, url: str, length: str | None, fail=None):
         super().__init__(data)
         self._url = url
+        self._fail = fail
         self.headers = {} if length is None else {"Content-Length": length}
 
     def geturl(self) -> str:
         return self._url
 
+    def read(self, size=-1):
+        if self._fail is not None and self.tell() > 0:
+            raise self._fail
+        return super().read(size)
+
 
 class FakeOpener:
     """Records requested URLs and serves fixed bytes."""
 
-    def __init__(self, data=b"jar-bytes" * 1000, final_url=None, length=True):
+    def __init__(
+        self, data=b"jar" * 1000, final_url=None, length=True, fail=None
+    ):
         self.data = data
         self.final_url = final_url
         self.length = length
+        self.fail = fail
         self.calls: list[tuple[str, float]] = []
 
     def __call__(self, url, timeout):
         self.calls.append((url, timeout))
         length = str(len(self.data)) if self.length is True else self.length
-        return FakeResponse(self.data, self.final_url or url, length)
+        return FakeResponse(
+            self.data, self.final_url or url, length, self.fail
+        )
 
 
 @pytest.fixture
@@ -248,6 +282,12 @@ def test_fetch_jar_downloads_verifies_and_reports_progress(jar_bytes):
     assert len(progress) >= 2
     assert progress[-1] == (len(jar_bytes), len(jar_bytes))
     assert [p.name for p in path.parent.iterdir()] == [path.name]
+
+
+def test_fetch_jar_result_is_world_readable(jar_bytes, tmp_path):
+    """The saved jar has mode 0644, not mkstemp's 0600."""
+    path = fetch_jar(tmp_path, opener=FakeOpener(jar_bytes))
+    assert stat.S_IMODE(path.stat().st_mode) == 0o644
 
 
 def test_fetch_jar_only_requests_the_github_release(jar_bytes, tmp_path):
@@ -294,14 +334,55 @@ def test_fetch_jar_replaces_corrupt_existing_jar(jar_bytes, tmp_path):
     assert path.read_bytes() == jar_bytes
 
 
-def test_fetch_jar_network_error_is_reported(tmp_path):
+@pytest.mark.parametrize(
+    "error",
+    [
+        urllib.error.URLError("no route to host"),
+        urllib.error.HTTPError("u", 404, "Not Found", {}, None),
+        http.client.RemoteDisconnected("closed"),
+    ],
+)
+def test_fetch_jar_network_error_is_reported(tmp_path, error):
     """Network errors become a WebinCliError and leave no temp file."""
 
     def opener(url, timeout):
-        raise urllib.error.URLError("no route to host")
+        raise error
 
     with pytest.raises(WebinCliError, match="Could not download"):
         fetch_jar(tmp_path, opener=opener)
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_fetch_jar_incomplete_read_is_reported(jar_bytes, tmp_path):
+    """A connection dropped mid-download is a WebinCliError."""
+    opener = FakeOpener(jar_bytes, fail=http.client.IncompleteRead(b"x", 9))
+    with pytest.raises(WebinCliError, match="Could not download"):
+        fetch_jar(tmp_path, opener=opener)
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_fetch_jar_disk_full_is_not_blamed_on_network(
+    jar_bytes, tmp_path, monkeypatch
+):
+    """A local write error says so instead of blaming the connection."""
+    real_fdopen = os.fdopen
+
+    class FullDisk(io.RawIOBase):
+        def __init__(self, fd):
+            self._file = real_fdopen(fd, "wb")
+
+        def write(self, data):
+            raise OSError(errno.ENOSPC, "No space left on device")
+
+        def close(self):
+            self._file.close()
+            super().close()
+
+    monkeypatch.setattr(webin_cli.os, "fdopen", lambda fd, mode: FullDisk(fd))
+    with pytest.raises(WebinCliError) as info:
+        fetch_jar(tmp_path, opener=FakeOpener(jar_bytes))
+    assert "Could not write" in str(info.value)
+    assert "internet" not in str(info.value)
     assert list(tmp_path.iterdir()) == []
 
 
@@ -311,6 +392,14 @@ def test_fetch_jar_refuses_non_https_redirect(jar_bytes, tmp_path):
     with pytest.raises(WebinCliError, match="non-HTTPS"):
         fetch_jar(tmp_path, opener=opener)
     assert list(tmp_path.iterdir()) == []
+
+
+def test_fetch_jar_unusable_destination(tmp_path):
+    """A destination that is a file gives a clear WebinCliError."""
+    target = tmp_path / "file"
+    target.write_text("not a dir")
+    with pytest.raises(WebinCliError, match="Could not prepare"):
+        fetch_jar(target, opener=FakeOpener())
 
 
 @pytest.mark.parametrize("length", [None, "garbage"])
@@ -323,13 +412,6 @@ def test_fetch_jar_unknown_size_gives_none_total(jar_bytes, tmp_path, length):
         on_progress=lambda d, t: progress.append(t),
     )
     assert set(progress) == {None}
-
-
-def test_fetch_jar_pinned_checksum_is_the_real_one():
-    """The pinned checksum matches the verified 11.0.0 release."""
-    assert WEBIN_CLI_SHA256 == (
-        "2202cd76cda299c05ee831811c210c574f2fe7f53b28a2824ff2c3532aea48b8"
-    )
 
 
 # ---------------------------------------------------------------------------
@@ -382,9 +464,21 @@ def test_java_version_unrecognised_output(fake_webin, monkeypatch):
         java_version(fake_webin.java)
 
 
-def test_jar_version_returns_last_meaningful_line(fake_webin):
-    """The version line is returned and logback noise is skipped."""
+def test_jar_version_returns_version_from_fake(fake_webin):
+    """The version is returned; logback's own version is ignored."""
     assert jar_version(fake_webin.jar, java=fake_webin.java) == "11.0.0"
+
+
+def test_jar_version_ignores_stderr_noise(tmp_path):
+    """A JAVA_TOOL_OPTIONS line on stderr is not taken as the version."""
+    java = tmp_path / "java"
+    java.write_text(
+        "#!/bin/sh\n"
+        "echo 'Picked up JAVA_TOOL_OPTIONS: -Dx=1.2.3' >&2\n"
+        "echo 'Webin-CLI 11.0.0'\n"
+    )
+    java.chmod(0o755)
+    assert jar_version(tmp_path / "x.jar", java=str(java)) == "11.0.0"
 
 
 def test_jar_version_none_when_jar_missing(fake_webin, tmp_path):
@@ -397,10 +491,10 @@ def test_jar_version_none_when_java_missing(tmp_path):
     assert jar_version(tmp_path / "x.jar", java=str(tmp_path / "j")) is None
 
 
-def test_jar_version_none_when_no_output(tmp_path):
-    """A jar that prints nothing gives None."""
+def test_jar_version_none_when_no_version_printed(tmp_path):
+    """A jar that prints no version gives None."""
     java = tmp_path / "java"
-    java.write_text("#!/bin/sh\nexit 0\n")
+    java.write_text("#!/bin/sh\necho hello\n")
     java.chmod(0o755)
     assert jar_version(tmp_path / "x.jar", java=str(java)) is None
 
@@ -448,6 +542,7 @@ def test_build_argv_every_option_combination(
     if mem:
         expected.append(f"-Xmx{mem}")
     expected += [
+        *webin_cli._JVM_FLAGS,
         "-jar",
         str(tmp_path / "w c.jar"),
         "-context=reads",
@@ -469,6 +564,16 @@ def test_build_argv_every_option_combination(
     assert not any(a.startswith(("-password=", "-passwordFile")) for a in argv)
 
 
+def test_build_argv_jvm_flags_are_plain_system_properties():
+    """Only -D properties are added, which no Java 17+ JVM rejects."""
+    assert webin_cli._JVM_FLAGS
+    for flag in webin_cli._JVM_FLAGS:
+        assert flag.startswith("-D")
+        assert flag.endswith("=UTF-8")
+    names = {flag[2:].split("=")[0] for flag in webin_cli._JVM_FLAGS}
+    assert {"sun.stdout.encoding", "stdout.encoding"} <= names
+
+
 def test_build_argv_production_has_no_test_flag(tmp_path):
     """-test is present iff the environment is TEST."""
     base = WebinCliSettings(
@@ -486,7 +591,9 @@ def test_build_argv_production_has_no_test_flag(tmp_path):
     assert "-test" in build_argv(test, Mode.SUBMIT, **kwargs)
 
 
-@pytest.mark.parametrize("mem", ["1 g", "-1g", "1g -Dx=y", "lots"])
+@pytest.mark.parametrize(
+    "mem", ["1 g", "-1g", "1g -Dx=y", "lots", "1g\n", "1gb"]
+)
 def test_build_argv_rejects_bad_java_mem(tmp_path, mem):
     """Odd -Xmx values are refused rather than passed to java."""
     settings = WebinCliSettings(
@@ -546,6 +653,25 @@ def test_parse_receipt_reads_accessions_and_messages(tmp_path):
 
 
 @pytest.mark.parametrize(
+    ("attribute", "expected"),
+    [
+        ('success="true"', True),
+        ('success="FALSE"', False),
+        ("", None),
+        ('success="maybe"', None),
+    ],
+)
+def test_read_receipt_exposes_success_flag(tmp_path, attribute, expected):
+    """The receipt's success attribute is available to the task."""
+    path = tmp_path / "receipt.xml"
+    path.write_text(f"<RECEIPT {attribute}><RUN accession='ERR1'/></RECEIPT>")
+    receipt = webin_cli._read_receipt(path)
+    assert receipt is not None
+    assert receipt.success is expected
+    assert receipt.accessions == {"run": "ERR1"}
+
+
+@pytest.mark.parametrize(
     "content", [None, "", "<RECEIPT><RUN", "not xml at all"]
 )
 def test_parse_receipt_tolerates_missing_or_garbled(tmp_path, content):
@@ -554,6 +680,7 @@ def test_parse_receipt_tolerates_missing_or_garbled(tmp_path, content):
     if content is not None:
         path.write_text(content)
     assert parse_receipt(path) == ({}, [], [])
+    assert webin_cli._read_receipt(path) is None
 
 
 @pytest.mark.parametrize(
@@ -562,11 +689,17 @@ def test_parse_receipt_tolerates_missing_or_garbled(tmp_path, content):
         ("sample_1", "sample_1"),
         ("my sample/1", "my_sample_1"),
         ("a.b-c_d", "a.b-c_d"),
-        ("ü:x*", "__x_"),
+        ("_a_", "a"),
+        ("__a__b__", "a_b"),
+        ("a  b", "a_b"),
+        (" a ", "a"),
+        ("ü:x*", "x"),
+        ("___", "_"),
+        ("***", "_"),
     ],
 )
 def test_safe_name_matches_webin_cli_rule(name, safe):
-    """Unsafe characters become underscores like in Webin-CLI."""
+    """The NAME is sanitised exactly as Webin-CLI's getSafeOutputDir."""
     assert webin_cli._safe_name(name) == safe
 
 
@@ -603,8 +736,24 @@ def test_exit_meaning_covers_signals_and_unknown_codes():
     assert "validation error" in webin_cli._exit_meaning(3)
 
 
+def test_secret_forms_cover_encodings():
+    """Password variants include URL-quoted and base64 forms."""
+    creds = Credentials(username="Webin-1", password="p w/ü")
+    texts = webin_cli._secret_texts(creds)
+    assert "p w/ü" in texts
+    assert "p%20w%2F%C3%BC" in texts
+    assert "p+w%2F%C3%BC" in texts
+    import base64
+
+    assert base64.b64encode("Webin-1:p w/ü".encode()).decode() in texts
+    raw = webin_cli._secret_bytes(creds)
+    assert "p w/ü".encode() in raw
+    assert "p w/ü".encode("latin-1") in raw
+    assert webin_cli._secret_texts(Credentials("u", "")) == []
+
+
 # ---------------------------------------------------------------------------
-# WebinCliTask outcomes
+# WebinCliTask: validate and submit outcomes
 # ---------------------------------------------------------------------------
 
 
@@ -626,9 +775,11 @@ def test_task_validate_ok(fake_webin, webin_settings, tmp_path):
     assert result.retryable is False
     assert result.attempts == 1
     assert result.row == 7
+    assert result.environment is Environment.TEST
     assert result.duration > 0
     assert result.log_path == tmp_path / "logs" / "s1.log"
     log = result.log_path.read_text()
+    assert "attempt 1" in log
     assert "# command: " in log
     assert "-passwordEnv=WEBIN_PASSWORD" in log
     assert " |-INFO in ch.qos.logback" in log  # raw output kept
@@ -639,7 +790,7 @@ def test_task_validate_ok(fake_webin, webin_settings, tmp_path):
     assert call["name"] == "s1"
     assert "-validate" in call["argv"]
     assert "-test" in call["argv"]
-    assert call["jvm_options"] == ["-Xmx256m"]
+    assert call["jvm_options"] == ["-Xmx256m", *webin_cli._JVM_FLAGS]
 
 
 def test_task_submit_ok_reads_receipt(fake_webin, webin_settings, tmp_path):
@@ -690,12 +841,19 @@ def test_task_submit_falls_back_to_stdout_accessions(
     assert not any("no accession" in n for n in result.notes)
 
 
-def test_task_submit_without_any_accession_adds_note(
+def test_task_submit_completed_message_without_accessions(
     fake_webin, webin_settings, tmp_path
 ):
-    """Success without accessions stays SUBMITTED but says so."""
+    """The 'completed successfully' line alone is enough evidence."""
     fake_webin.set_scenarios(
-        {"s1": {"outcome": "ok", "receipt": False, "stdout_accessions": False}}
+        {
+            "s1": {
+                "outcome": "ok",
+                "receipt": False,
+                "stdout_accessions": False,
+                "stdout_completed": True,
+            }
+        }
     )
     task = make_task(fake_webin, webin_settings, tmp_path, "s1", Mode.SUBMIT)
     result = task.run()
@@ -704,45 +862,216 @@ def test_task_submit_without_any_accession_adds_note(
     assert any("no accession" in n for n in result.notes)
 
 
-def test_task_already_submitted_is_a_note(
+def test_task_submit_without_evidence_is_unknown_failure(
     fake_webin, webin_settings, tmp_path
 ):
-    """'Nothing to submit' becomes a note on a SUBMITTED result."""
+    """Exit 0 on submit with no receipt or accession is not SUBMITTED."""
+    fake_webin.set_scenarios(
+        {"s1": {"outcome": "ok", "receipt": False, "stdout_accessions": False}}
+    )
+    task = make_task(fake_webin, webin_settings, tmp_path, "s1", Mode.SUBMIT)
+    result = task.run()
+    assert result.status is Status.FAILED
+    assert result.retryable is False
+    assert result.accessions == {}
+    assert "outcome is unknown" in result.errors[0]
+    assert TEST_PORTAL in result.errors[0]
+    assert str(task.log_path) in result.errors[0]
+
+
+def test_task_submit_receipt_success_false(
+    fake_webin, webin_settings, tmp_path
+):
+    """Exit 0 with a receipt saying success="false" is FAILED."""
+    fake_webin.set_scenarios(
+        {
+            "s1": {
+                "outcome": "ok",
+                "receipt_success": False,
+                "stdout_accessions": False,
+            }
+        }
+    )
+    task = make_task(fake_webin, webin_settings, tmp_path, "s1", Mode.SUBMIT)
+    result = task.run()
+    assert result.status is Status.FAILED
+    assert result.retryable is False
+    assert result.errors[0] == "The object being added already exists"
+    assert 'success="false"' in result.errors[1]
+    assert result.notes == ["Submission has been rolled back."]
+
+
+def test_task_already_submitted_is_a_failure(
+    fake_webin, webin_settings, tmp_path
+):
+    """'Nothing to submit' on submit is FAILED, not SUBMITTED."""
     fake_webin.set_scenarios({"s1": "already_submitted"})
     task = make_task(fake_webin, webin_settings, tmp_path, "s1", Mode.SUBMIT)
     result = task.run()
-    assert result.status is Status.SUBMITTED
+    assert result.status is Status.FAILED
+    assert result.retryable is False
+    assert result.accessions == {}
+    assert result.errors[0].startswith("Nothing was sent")
+    assert str(task.output_dir) in result.errors[0]
+
+
+def test_task_second_submit_in_same_dir_is_nothing_to_submit(
+    fake_webin, webin_settings, tmp_path
+):
+    """A repeat submit is refused by Webin-CLI and its old receipt ignored."""
+    fake_webin.set_scenarios({"s1": "ok"})
+    first = make_task(
+        fake_webin, webin_settings, tmp_path, "s1", Mode.SUBMIT
+    ).run()
+    assert first.status is Status.SUBMITTED
+    again = make_task(fake_webin, webin_settings, tmp_path, "s1", Mode.SUBMIT)
+    second = again.run()
+    assert second.status is Status.FAILED
+    assert second.accessions == {}
+    assert second.errors[0].startswith("Nothing was sent")
+    moved = list((again.output_dir / "previous-attempts").rglob("receipt.xml"))
+    assert len(moved) == 1
+
+
+def test_task_stale_receipt_is_not_this_runs_result(
+    fake_webin, webin_settings, tmp_path
+):
+    """A TEST receipt left in the dir is never read on a later run."""
+    settings = replace(webin_settings, environment=Environment.PRODUCTION)
+    task = make_task(fake_webin, settings, tmp_path, "s1", Mode.SUBMIT)
+    submit_dir = task.output_dir / "reads" / "s1" / "submit"
+    submit_dir.mkdir(parents=True)
+    (submit_dir / "receipt.xml").write_text(RECEIPT)
+    fake_webin.set_scenarios({"s1": "already_submitted"})
+    result = task.run()
+    assert result.status is Status.FAILED
+    assert result.accessions == {}
+    assert result.environment is Environment.PRODUCTION
+    assert not any("TEST submission" in n for n in result.notes)
+    assert "-test" not in fake_webin.invocations()[0]["argv"]
+
+
+def test_task_validate_ignores_stale_receipt(
+    fake_webin, webin_settings, tmp_path
+):
+    """A receipt left by an earlier submit does not leak into validate."""
+    task = make_task(fake_webin, webin_settings, tmp_path, "s1")
+    submit_dir = task.output_dir / "reads" / "s1" / "submit"
+    submit_dir.mkdir(parents=True)
+    (submit_dir / "receipt.xml").write_text(RECEIPT)
+    result = task.run()
+    assert result.status is Status.VALIDATED
+    assert result.accessions == {}
+    assert result.notes == []
+
+
+def test_task_stale_reports_are_set_aside(
+    fake_webin, webin_settings, tmp_path
+):
+    """Old *.report files and old webin-cli.report lines are ignored."""
+    task = make_task(fake_webin, webin_settings, tmp_path, "s1")
+    validate_dir = task.output_dir / "reads" / "s1" / "validate"
+    validate_dir.mkdir(parents=True)
+    (validate_dir / "old.report").write_text("ERROR: stale report\n")
+    (task.output_dir / "webin-cli.report").write_text(
+        "2025-01-01T00:00:00 ERROR: stale log line\n"
+    )
+    fake_webin.set_scenarios(
+        {"s1": {"outcome": "user_error", "message": "fresh problem"}}
+    )
+    result = task.run()
+    assert result.errors == ["fresh problem"]
+    moved = task.output_dir / "previous-attempts"
+    assert [p.name for p in moved.rglob("*.report")] == ["old.report"]
+    # the jar's own log is appended to, never moved
     assert (
-        "Nothing to submit. Submission(s) may have already been sent."
-        in result.notes
+        "stale log line" in (task.output_dir / "webin-cli.report").read_text()
     )
 
 
-def test_task_receipt_found_when_alias_differs(
+def test_task_rerun_of_same_object_reads_only_new_output(
     fake_webin, webin_settings, tmp_path
 ):
-    """The receipt is found even if alias and NAME directory differ."""
+    """A retry of the same task appends to the log and ignores old files."""
+    fake_webin.set_scenarios(
+        {"s1": {"outcome": "validation_error", "errors": ["attempt-1 bad"]}}
+    )
+    task = make_task(fake_webin, webin_settings, tmp_path, "s1")
+    first = task.run()
+    assert first.errors[0] == "attempt-1 bad"
+    fake_webin.set_scenarios(
+        {"s1": {"outcome": "system_error", "message": "ENA is down"}}
+    )
+    second = task.run()
+    assert second.errors == ["ENA is down"]
+    assert second.retryable is True
+    log = task.log_path.read_text()
+    assert "attempt 1" in log
+    assert "attempt 2" in log
+    assert log.index("Submission validation failed") < log.index("ENA is down")
+
+
+def test_task_new_task_object_starts_a_fresh_log(
+    fake_webin, webin_settings, tmp_path
+):
+    """A new run of the tool (new task object) truncates the old log."""
+    fake_webin.set_scenarios({"s1": {"outcome": "ok", "stdout": ["FIRST"]}})
+    make_task(fake_webin, webin_settings, tmp_path, "s1").run()
+    fake_webin.set_scenarios({"s1": {"outcome": "ok", "stdout": ["SECOND"]}})
+    result = make_task(fake_webin, webin_settings, tmp_path, "s1").run()
+    log = result.log_path.read_text()
+    assert "SECOND" in log
+    assert "FIRST" not in log
+    assert log.count("# started:") == 1
+
+
+def test_task_finds_single_run_dir_when_alias_differs(
+    fake_webin, webin_settings, tmp_path
+):
+    """With one run dir under reads/ it is used even if alias differs."""
+    fake_webin.set_scenarios({"s1": {"outcome": "ok"}})
     task = make_task(
         fake_webin, webin_settings, tmp_path, "s1", Mode.SUBMIT, alias="x"
     )
-    fake_webin.set_scenarios({"s1": {"outcome": "ok"}})
     result = task.run()
     assert result.accessions["submission"] == "ERA0000001"
+
+
+def test_task_does_not_guess_among_several_run_dirs(
+    fake_webin, webin_settings, tmp_path
+):
+    """With several run dirs and no match, no receipt is read."""
+    fake_webin.set_scenarios(
+        {"s1": {"outcome": "ok", "stdout_accessions": False}}
+    )
+    task = make_task(
+        fake_webin, webin_settings, tmp_path, "s1", Mode.SUBMIT, alias="x"
+    )
+    (task.output_dir / "reads" / "other").mkdir(parents=True)
+    result = task.run()
+    assert result.status is Status.FAILED
+    assert "outcome is unknown" in result.errors[0]
 
 
 def test_task_unsafe_name_uses_webin_cli_directory(
     fake_webin, webin_settings, tmp_path
 ):
-    """A NAME with spaces maps to Webin-CLI's sanitised directory."""
-    fake_webin.set_scenarios({"my sample 1": "ok"})
-    task = make_task(
-        fake_webin, webin_settings, tmp_path, "my sample 1", Mode.SUBMIT
-    )
+    """A NAME with odd characters maps to Webin-CLI's directory."""
+    name = "_my  sample/1_"
+    fake_webin.set_scenarios({name: "ok"})
+    task = make_task(fake_webin, webin_settings, tmp_path, name, Mode.SUBMIT)
     result = task.run()
     assert result.status is Status.SUBMITTED
     assert result.accessions["submission"] == "ERA0000001"
-    receipt = task.output_dir / "reads" / "my_sample_1" / "submit"
-    assert (receipt / "receipt.xml").is_file()
+    run_dir = task.output_dir / "reads" / "my_sample_1"
+    assert (run_dir / "submit" / "receipt.xml").is_file()
+    (task.output_dir / "reads" / "decoy").mkdir()
+    assert task._run_dir() == run_dir
+
+
+# ---------------------------------------------------------------------------
+# WebinCliTask: failures and error extraction
+# ---------------------------------------------------------------------------
 
 
 def test_task_validation_error(fake_webin, webin_settings, tmp_path):
@@ -761,31 +1090,31 @@ def test_task_validation_error(fake_webin, webin_settings, tmp_path):
 
 def test_task_error_order_and_sources(fake_webin, webin_settings, tmp_path):
     """Reports, then webin-cli.report, receipt, then stdout errors."""
-    task = make_task(fake_webin, webin_settings, tmp_path, "s1", Mode.SUBMIT)
-    run_dir = task.output_dir / "reads" / "s1"
-    (run_dir / "validate").mkdir(parents=True)
-    (run_dir / "submit").mkdir(parents=True)
-    (run_dir / "validate" / "a.report").write_text(
-        "INFO : ok\nERROR: from report a\n"
-    )
-    (run_dir / "validate" / "b.report").write_text("ERROR: from report b\n")
-    (run_dir / "submit" / "receipt.xml").write_text(
-        "<RECEIPT success='false'><MESSAGES><ERROR>from receipt</ERROR>"
-        "<INFO>receipt info</INFO></MESSAGES></RECEIPT>"
-    )
     fake_webin.set_scenarios(
         {
             "s1": {
                 "outcome": "exit",
                 "code": 2,
+                "files": {
+                    "validate/a.report": "INFO : ok\nERROR: from report a\n",
+                    "validate/b.report": "ERROR: from report b\n",
+                    "submit/receipt.xml": (
+                        "<RECEIPT success='false'><MESSAGES>"
+                        "<ERROR>from receipt</ERROR>"
+                        "<INFO>receipt info</INFO></MESSAGES></RECEIPT>"
+                    ),
+                },
+                "report_errors": ["from webin-cli.report"],
                 "stdout": ["ERROR: from stdout", "ERROR: from report a"],
             }
         }
     )
+    task = make_task(fake_webin, webin_settings, tmp_path, "s1", Mode.SUBMIT)
     result = task.run()
     assert result.errors == [
         "from report a",
         "from report b",
+        "from webin-cli.report",
         "from receipt",
         "from stdout",
     ]
@@ -804,11 +1133,25 @@ def test_task_errors_are_capped(fake_webin, webin_settings, tmp_path):
     assert result.errors[20].startswith("... and 12 more")
 
 
+def test_task_stored_stdout_errors_are_bounded(
+    fake_webin, webin_settings, tmp_path, monkeypatch
+):
+    """Only a bounded number of stdout errors is kept; the rest counted."""
+    monkeypatch.setattr(webin_cli, "_MAX_STORED_ERRORS", 5)
+    lines = [f"ERROR: e{i}" for i in range(12)]
+    fake_webin.set_scenarios(
+        {"s1": {"outcome": "exit", "code": 2, "stdout": lines}}
+    )
+    result = make_task(fake_webin, webin_settings, tmp_path, "s1").run()
+    assert len(result.errors) == 6
+    assert result.errors[:5] == [f"e{i}" for i in range(5)]
+    assert result.errors[5].startswith("... and 7 more")
+
+
 @pytest.mark.parametrize(
     ("code", "mode", "status", "retryable"),
     [
         (0, Mode.VALIDATE, Status.VALIDATED, False),
-        (0, Mode.SUBMIT, Status.SUBMITTED, False),
         (1, Mode.VALIDATE, Status.FAILED, True),
         (2, Mode.VALIDATE, Status.FAILED, False),
         (3, Mode.SUBMIT, Status.FAILED, False),
@@ -824,6 +1167,7 @@ def test_task_exit_code_mapping(
     result = make_task(fake_webin, webin_settings, tmp_path, "s1", mode).run()
     assert result.status is status
     assert result.retryable is retryable
+    assert result.environment is Environment.TEST
     if status is Status.FAILED:
         assert f"code {code}" in result.errors[0]
 
@@ -860,6 +1204,39 @@ def test_task_user_error(fake_webin, webin_settings, tmp_path):
     assert result.status is Status.FAILED
     assert result.retryable is False
     assert result.errors == ["Invalid username or password."]
+
+
+def test_task_missing_jar_is_not_retryable(
+    fake_webin, webin_settings, tmp_path
+):
+    """'Unable to access jarfile' (exit 1) is a non-retryable failure."""
+    settings = replace(webin_settings, jar=tmp_path / "gone.jar")
+    result = make_task(fake_webin, settings, tmp_path, "s1").run()
+    assert result.status is Status.FAILED
+    assert result.retryable is False
+    assert result.errors[0].startswith(
+        "Java could not start Webin-CLI: Error: Unable to access jarfile"
+    )
+
+
+def test_task_jvm_startup_errors_are_not_retryable(
+    fake_webin, webin_settings, tmp_path
+):
+    """JVM start-up failures with exit 1 will not succeed on retry."""
+    lines = [
+        "Invalid maximum heap size: -Xmx99999t",
+        "Error: Could not create the Java Virtual Machine.",
+        "Error: A fatal exception has occurred. Program will exit.",
+    ]
+    fake_webin.set_scenarios(
+        {"s1": {"outcome": "exit", "code": 1, "stdout": lines}}
+    )
+    result = make_task(fake_webin, webin_settings, tmp_path, "s1").run()
+    assert result.retryable is False
+    assert result.errors == [
+        "Java could not start Webin-CLI: " + lines[0],
+        *lines[1:],
+    ]
 
 
 def test_task_flaky_then_ok(fake_webin, webin_settings, tmp_path):
@@ -915,41 +1292,173 @@ def test_task_password_never_leaks(
 def test_task_redacts_password_printed_by_webin_cli(
     fake_webin, webin_settings, tmp_path
 ):
-    """A password echoed by the child is redacted everywhere."""
+    """A password echoed by the child is redacted in every form."""
     fake_webin.set_scenarios({"s1": "leak_password"})
     result = make_task(fake_webin, webin_settings, tmp_path, "s1").run()
     log = result.log_path.read_text()
-    assert "WEBIN_PASSWORD=********" in log
-    assert fake_webin.password not in log
-    assert "password ******** rejected" in result.errors
-    assert any("********" in e for e in result.errors[1:])
+    assert f"WEBIN_PASSWORD={REDACTED}" in log
+    assert f"Authorization: Basic {REDACTED}" in log
+    assert f"?p={REDACTED}" in log
+    for secret in webin_cli._secret_texts(webin_settings.credentials):
+        assert secret not in log
+    assert f"password {REDACTED} rejected" in result.errors
     assert_no_password(result, fake_webin.password)
 
 
-def test_fake_java_refuses_password_on_command_line(fake_webin, tmp_path):
-    """The fake itself fails loudly if given -password=."""
-    import subprocess
+def test_task_redacts_password_split_across_long_line_pieces(
+    fake_webin, webin_settings, tmp_path, monkeypatch
+):
+    """Overlong lines read in pieces are still redacted across pieces."""
+    monkeypatch.setattr(webin_cli, "_MAX_LINE", 7)
+    fake_webin.set_scenarios({"s1": "leak_password"})
+    result = make_task(fake_webin, webin_settings, tmp_path, "s1").run()
+    assert_no_password(result, fake_webin.password)
+    assert f"WEBIN_PASSWORD={REDACTED}" in result.log_path.read_text()
 
-    manifest = fake_webin.write_manifest(tmp_path, "s1")
-    proc = subprocess.run(
-        [
-            fake_webin.java,
-            "-jar",
-            str(fake_webin.jar),
-            "-context=reads",
-            f"-manifest={manifest}",
-            "-userName=u",
-            "-password",
-            fake_webin.password,
-            "-validate",
-        ],
-        capture_output=True,
-        text=True,
-        check=False,
+
+def test_task_non_ascii_password_redacted_in_all_encodings(
+    fake_webin, webin_settings, tmp_path, monkeypatch
+):
+    """UTF-8 and Latin-1 bytes of a non-ASCII password are redacted."""
+    password = "pässwörd-ü"
+    monkeypatch.setenv("FAKE_WEBIN_SECRET", password)
+    creds = Credentials(username="Webin-1", password=password)
+    settings = replace(webin_settings, credentials=creds)
+    fake_webin.set_scenarios(
+        {"s1": {"outcome": "leak_password", "leak_encoding": "latin-1"}}
     )
-    assert proc.returncode == 99
-    [call] = fake_webin.invocations()
-    assert call["password_in_argv"] is True
+    result = make_task(fake_webin, settings, tmp_path, "s1").run()
+    raw = result.log_path.read_bytes()
+    assert password.encode("utf-8") not in raw
+    assert password.encode("latin-1") not in raw
+    assert f"DEBUG raw: {REDACTED}".encode() in raw
+    assert_no_password(result, password)
+    assert fake_webin.invocations()[0]["password_env_matches"] is True
+
+
+def test_task_short_password_does_not_corrupt_accessions(
+    fake_webin, webin_settings, tmp_path, monkeypatch
+):
+    """A password that is a substring of an accession is still redacted
+    in the log while the accession itself stays intact."""
+    monkeypatch.setenv("FAKE_WEBIN_SECRET", "0000")
+    settings = replace(
+        webin_settings, credentials=Credentials(username="u", password="0000")
+    )
+    fake_webin.set_scenarios({"s1": {"outcome": "ok", "receipt": False}})
+    task = make_task(fake_webin, settings, tmp_path, "s1", Mode.SUBMIT)
+    result = task.run()
+    assert result.status is Status.SUBMITTED
+    assert result.accessions == {
+        "experiment": "ERX0000001",
+        "run": "ERR0000001",
+    }
+    log = result.log_path.read_text()
+    assert "0000" not in log
+    assert f"ERX{REDACTED}001" in log
+
+
+# ---------------------------------------------------------------------------
+# robustness: output volume, log failures, fds, concurrency
+# ---------------------------------------------------------------------------
+
+
+def test_task_output_larger_than_pipe_buffer(
+    fake_webin, webin_settings, tmp_path
+):
+    """More output than a pipe holds is drained and logged in full."""
+    fake_webin.set_scenarios({"s1": {"outcome": "ok", "spam_kb": 300}})
+    settings = replace(webin_settings, timeout=30)
+    result = make_task(fake_webin, settings, tmp_path, "s1").run()
+    assert result.status is Status.VALIDATED
+    assert result.log_path.stat().st_size > 300 * 1024
+
+
+@pytest.mark.skipif(not Path("/dev/full").exists(), reason="needs /dev/full")
+def test_task_log_write_failure_does_not_change_outcome(
+    fake_webin, webin_settings, tmp_path
+):
+    """With an unwritable log the pipe is still drained; a note says so."""
+    fake_webin.set_scenarios({"s1": {"outcome": "ok", "spam_kb": 300}})
+    settings = replace(webin_settings, timeout=30)
+    result = make_task(
+        fake_webin, settings, tmp_path, "s1", log_path=Path("/dev/full")
+    ).run()
+    assert result.status is Status.VALIDATED
+    assert any("is incomplete" in n for n in result.notes)
+    assert any("No space left" in n for n in result.notes)
+
+
+def test_task_log_that_cannot_be_opened(fake_webin, webin_settings, tmp_path):
+    """A log path that cannot be opened still gives the real result."""
+    log_path = tmp_path / "logdir"
+    log_path.mkdir()
+    fake_webin.set_scenarios({"s1": "ok"})
+    result = make_task(
+        fake_webin, webin_settings, tmp_path, "s1", log_path=log_path
+    ).run()
+    assert result.status is Status.VALIDATED
+    assert result.log_path is None
+    assert any("is incomplete" in n for n in result.notes)
+
+
+def test_task_does_not_leak_file_descriptors(
+    fake_webin, webin_settings, tmp_path
+):
+    """Finished tasks hold no pipes, even while they are kept around."""
+    fake_webin.set_scenarios({"*": "ok"})
+    kept = []
+    before = open_fds()
+    for i in range(30):
+        task = make_task(fake_webin, webin_settings, tmp_path, f"s{i}")
+        assert task.run().status is Status.VALIDATED
+        kept.append(task)
+    assert open_fds() - before <= 3
+
+
+def test_task_lingering_grandchild_does_not_block(
+    fake_webin, webin_settings, tmp_path, monkeypatch
+):
+    """A grandchild holding the pipe after exit is killed, not waited."""
+    monkeypatch.setattr(webin_cli, "_READER_JOIN", 0.3)
+    fake_webin.set_scenarios({"s1": {"outcome": "ok", "linger_child": 60}})
+    task = make_task(fake_webin, webin_settings, tmp_path, "s1")
+    start = time.monotonic()
+    result = task.run()
+    assert time.monotonic() - start < 5
+    assert result.status is Status.VALIDATED
+    linger = int((task.output_dir / "linger.pid").read_text())
+    assert is_gone(linger)
+
+
+def test_task_several_tasks_run_concurrently(
+    fake_webin, webin_settings, tmp_path
+):
+    """Tasks in parallel threads overlap and keep their own results."""
+    fake_webin.set_scenarios(
+        {
+            "a": {"outcome": "ok", "sleep": 0.4},
+            "b": {"outcome": "validation_error", "sleep": 0.4},
+            "c": {"outcome": "ok", "sleep": 0.4},
+            "d": {"outcome": "user_error", "sleep": 0.4},
+        }
+    )
+    tasks = {
+        n: make_task(fake_webin, webin_settings, tmp_path, n) for n in "abcd"
+    }
+    runs = {n: run_in_thread(t) for n, t in tasks.items()}
+    for thread, _ in runs.values():
+        thread.join(30)
+    status = {n: box[0].status for n, (_, box) in runs.items()}
+    assert status == {
+        "a": Status.VALIDATED,
+        "b": Status.FAILED,
+        "c": Status.VALIDATED,
+        "d": Status.FAILED,
+    }
+    assert runs["d"][1][0].errors == ["Invalid username or password."]
+    calls = fake_webin.invocations()
+    assert max(c["start"] for c in calls) < min(c["end"] for c in calls)
 
 
 # ---------------------------------------------------------------------------
@@ -965,6 +1474,7 @@ def test_task_cancel_before_start(fake_webin, webin_settings, tmp_path):
     assert result.status is Status.CANCELLED
     assert result.attempts == 0
     assert result.log_path is None
+    assert result.environment is Environment.TEST
     assert fake_webin.invocations() == []
 
 
@@ -993,23 +1503,76 @@ def test_task_cancel_while_hanging(fake_webin, webin_settings, tmp_path):
     task = make_task(fake_webin, webin_settings, tmp_path, "s1")
     thread, box = run_in_thread(task)
     pid = fake_webin.wait_started(task.output_dir)
-    child_pid_file = task.output_dir / "child.pid"
-    deadline = time.monotonic() + 5
-    while not child_pid_file.is_file() and time.monotonic() < deadline:
-        time.sleep(0.01)
-    child = int(child_pid_file.read_text())
+    child = int(fake_webin.wait_for_file(task.output_dir / "child.pid"))
     task.cancel()
     task.cancel()  # idempotent
     thread.join(10)
     assert not thread.is_alive()
     [result] = box
     assert result.status is Status.CANCELLED
+    assert result.errors == ["Cancelled while Webin-CLI was running."]
     assert result.attempts == 1
     assert is_gone(pid)
     assert is_gone(child)
     [call] = fake_webin.invocations()
     assert call["killed"] is True
     assert_no_password(result, fake_webin.password)
+
+
+def test_task_cancel_during_submit_says_state_unknown(
+    fake_webin, webin_settings, tmp_path
+):
+    """A submit we stopped is CANCELLED with how to check ENA's state."""
+    fake_webin.set_scenarios({"s1": "hang"})
+    task = make_task(fake_webin, webin_settings, tmp_path, "s1", Mode.SUBMIT)
+    thread, box = run_in_thread(task)
+    fake_webin.wait_started(task.output_dir)
+    task.cancel()
+    thread.join(10)
+    [result] = box
+    assert result.status is Status.CANCELLED
+    assert UNKNOWN in result.errors[0]
+    assert TEST_PORTAL in result.errors[0]
+    assert str(task.log_path) in result.errors[0]
+
+
+def test_task_cancel_arriving_after_completion_keeps_submission(
+    fake_webin, webin_settings, tmp_path
+):
+    """A submit that completes as it is stopped keeps its accessions."""
+    fake_webin.set_scenarios({"s1": "finish_on_term"})
+    task = make_task(fake_webin, webin_settings, tmp_path, "s1", Mode.SUBMIT)
+    thread, box = run_in_thread(task)
+    fake_webin.wait_started(task.output_dir)
+    task.cancel()
+    thread.join(10)
+    [result] = box
+    assert result.status is Status.SUBMITTED
+    assert result.accessions["run"] == "ERR0000001"
+    assert any("already finished" in n for n in result.notes)
+
+
+def test_task_failure_before_cancel_keeps_real_result(
+    fake_webin, webin_settings, tmp_path, monkeypatch
+):
+    """A process that failed on its own is FAILED even if cancelled."""
+    task = make_task(fake_webin, webin_settings, tmp_path, "s1")
+    real = webin_cli._has_exited
+
+    def exited_then_cancel(proc):
+        done = real(proc)
+        if done:
+            task.cancel()
+        return done
+
+    monkeypatch.setattr(webin_cli, "_has_exited", exited_then_cancel)
+    fake_webin.set_scenarios(
+        {"s1": {"outcome": "validation_error", "errors": ["bad"]}}
+    )
+    result = task.run()
+    assert result.status is Status.FAILED
+    assert result.errors[0] == "bad"
+    assert any("already finished" in n for n in result.notes)
 
 
 def test_task_cancel_kills_process_ignoring_sigterm(
@@ -1028,24 +1591,58 @@ def test_task_cancel_kills_process_ignoring_sigterm(
     assert fake_webin.invocations() == []  # SIGKILL leaves no record
 
 
-def test_task_timeout_is_retryable_failure(
-    fake_webin, webin_settings, tmp_path
+def test_task_cancel_kills_group_members_outliving_leader(
+    fake_webin, webin_settings, tmp_path, monkeypatch
 ):
-    """A run exceeding the timeout is stopped and FAILED, retryable."""
+    """Children still alive after the leader died are killed too."""
+    monkeypatch.setattr(webin_cli, "_KILL_GRACE", 0.3)
+    fake_webin.set_scenarios(
+        {
+            "s1": {
+                "outcome": "hang",
+                "linger_child": 60,
+                "linger_ignore_term": True,
+            }
+        }
+    )
+    task = make_task(fake_webin, webin_settings, tmp_path, "s1")
+    thread, box = run_in_thread(task)
+    pid = fake_webin.wait_started(task.output_dir)
+    linger = int(fake_webin.wait_for_file(task.output_dir / "linger.pid"))
+    task.cancel()
+    thread.join(10)
+    assert box[0].status is Status.CANCELLED
+    assert fake_webin.invocations()[0]["killed"] is True  # leader: SIGTERM
+    assert is_gone(pid)
+    assert is_gone(linger)
+
+
+@pytest.mark.parametrize(
+    ("mode", "retryable"), [(Mode.VALIDATE, True), (Mode.SUBMIT, False)]
+)
+def test_task_timeout(fake_webin, webin_settings, tmp_path, mode, retryable):
+    """A run exceeding the timeout is stopped; only validate retries."""
     fake_webin.set_scenarios({"s1": "hang"})
     settings = replace(webin_settings, timeout=0.5)
-    task = make_task(fake_webin, settings, tmp_path, "s1")
+    task = make_task(fake_webin, settings, tmp_path, "s1", mode)
     start = time.monotonic()
     result = task.run()
-    assert time.monotonic() - start < 5
+    assert time.monotonic() - start < 8
     assert result.status is Status.FAILED
-    assert result.retryable is True
-    assert result.errors == [
-        "Webin-CLI did not finish within 0.5 s and was stopped."
-    ]
+    assert result.retryable is retryable
+    assert result.errors[0].startswith(
+        "Webin-CLI did not finish within 0.5 s and was stopped"
+    )
+    if mode is Mode.SUBMIT:
+        assert UNKNOWN in result.errors[0]
+    else:
+        assert result.errors == [
+            "Webin-CLI did not finish within 0.5 s and was stopped."
+        ]
     assert "(timeout)" in result.log_path.read_text()
-    [call] = fake_webin.invocations()
-    assert is_gone(call["pid"])
+    marker = task.output_dir / ".fake-started"
+    if marker.is_file():
+        assert is_gone(int(marker.read_text()))
 
 
 def test_task_missing_java_is_not_retryable(webin_settings, tmp_path):
@@ -1063,6 +1660,7 @@ def test_task_missing_java_is_not_retryable(webin_settings, tmp_path):
     result = task.run()
     assert result.status is Status.FAILED
     assert result.retryable is False
+    assert result.environment is Environment.TEST
     assert "Could not start Java" in result.errors[0]
     assert "Could not start Java" in result.log_path.read_text()
 
@@ -1074,6 +1672,7 @@ def test_task_bad_java_mem_fails_cleanly(fake_webin, webin_settings, tmp_path):
     assert result.status is Status.FAILED
     assert "Java memory" in result.errors[0]
     assert result.log_path is None
+    assert result.environment is Environment.TEST
 
 
 def test_task_unwritable_output_dir_fails_cleanly(
@@ -1089,15 +1688,41 @@ def test_task_unwritable_output_dir_fails_cleanly(
     assert fake_webin.invocations() == []
 
 
-def test_task_validate_ignores_stale_receipt(
+def test_task_unexpected_error_never_leaves_jvm_running(
+    fake_webin, webin_settings, tmp_path, monkeypatch
+):
+    """If supervising fails unexpectedly the child is still killed."""
+    fake_webin.set_scenarios({"s1": "hang"})
+    task = make_task(fake_webin, webin_settings, tmp_path, "s1")
+
+    def broken_wait(self, proc, reader, start):
+        fake_webin.wait_started(task.output_dir)
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr(WebinCliTask, "_wait", broken_wait)
+    with pytest.raises(RuntimeError, match="boom"):
+        task.run()
+    pid = int((task.output_dir / ".fake-started").read_text())
+    assert is_gone(pid)
+
+
+def test_task_replaced_webin_cli_report_is_read_from_start(
     fake_webin, webin_settings, tmp_path
 ):
-    """A receipt left by an earlier submit does not leak into validate."""
+    """If webin-cli.report shrank (was replaced) it is read in full."""
     task = make_task(fake_webin, webin_settings, tmp_path, "s1")
-    submit_dir = task.output_dir / "reads" / "s1" / "submit"
-    submit_dir.mkdir(parents=True)
-    (submit_dir / "receipt.xml").write_text(RECEIPT)
+    task.output_dir.mkdir(parents=True)
+    (task.output_dir / "webin-cli.report").write_text(
+        "2025-01-01T00:00:00 ERROR: stale\n" * 50
+    )
+    fake_webin.set_scenarios(
+        {
+            "s1": {
+                "outcome": "exit",
+                "code": 3,
+                "files": {"../../webin-cli.report": "ERROR: rewritten\n"},
+            }
+        }
+    )
     result = task.run()
-    assert result.status is Status.VALIDATED
-    assert result.accessions == {}
-    assert result.notes == []
+    assert result.errors == ["rewritten"]

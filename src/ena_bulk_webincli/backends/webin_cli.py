@@ -5,21 +5,28 @@ to download that jar, how to run it safely (argument list, no shell,
 password only in the child's environment) and how to turn its exit
 code, receipt and report files into a :class:`TaskResult`.
 
-Webin-CLI 11.0.0 facts relied on here:
+Webin-CLI 11.0.0 facts relied on here (checked in the jar itself):
 
 * Exit codes: 0 success, 1 internal error, 2 user error, 3 validation
   error.
 * ``-passwordEnv=VAR`` names an environment variable that holds the
   password, so the password never has to appear on the command line.
-* Output goes to ``<outputDir>/<context>/<name>/<validate|submit>/``
-  where ``<name>`` is the manifest ``NAME`` with every character
-  outside ``[a-zA-Z0-9-_.]`` replaced by ``_``. A log called
-  ``webin-cli.report`` is written in ``<outputDir>`` itself, so every
-  task needs its own output directory.
+* Output goes to ``<outputDir>/<context>/<name>/<validate|submit>/``.
+  ``<name>`` is the manifest ``NAME`` with every character outside
+  ``[a-zA-Z0-9-_.]`` replaced by ``_``, runs of ``_`` collapsed, and
+  leading and trailing ``_`` removed (unless the name is all ``_``).
+* ``<outputDir>/webin-cli.report`` is a log the jar appends to, and
+  ``<outputDir>/submit.json`` lists checksums of bundles already
+  submitted from that folder; a second submit of the same bundle
+  prints "Nothing to submit..." and exits 0 without contacting ENA.
+  Every task therefore needs its own output directory.
 """
 
+import base64
 import contextlib
 import hashlib
+import http.client
+import locale
 import os
 import re
 import shlex
@@ -28,10 +35,12 @@ import subprocess
 import tempfile
 import threading
 import time
+import urllib.parse
 import urllib.request
 import xml.etree.ElementTree as ET
+from collections import deque
 from collections.abc import Callable, Iterable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
 from typing import IO, Any
@@ -59,8 +68,8 @@ MIN_JAVA: int = 17
 """Oldest Java major version Webin-CLI 11 runs on."""
 
 _RELEASE_PREFIX = "https://github.com/enasequence/webin-cli/releases/download/"
-_VERSION_RE = re.compile(r"^\d+\.\d+\.\d+$")
-_JAVA_MEM_RE = re.compile(r"^\d+[kKmMgGtT]?$")
+_VERSION_RE = re.compile(r"\d+\.\d+\.\d+")
+_JAVA_MEM_RE = re.compile(r"\d+[kKmMgGtT]?")
 _CONTEXT = "reads"
 _CACHE_NAME = "ena-bulk-webincli"
 _CHUNK = 1024 * 1024
@@ -69,15 +78,41 @@ _PROBE_TIMEOUT = 60.0
 _POLL_INTERVAL = 0.05
 _KILL_GRACE = 5.0
 _READER_JOIN = 5.0
+_MAX_LINE = 1024 * 1024
 _MAX_ERRORS = 20
+_MAX_STORED_ERRORS = 500
+_MAX_JVM_ERRORS = 5
+_TAIL_KEEP = 200
 _TAIL_LINES = 5
 _REDACTED = "********"
+_PREVIOUS_DIR = "previous-attempts"
+
+# Make the JVM write its console output as UTF-8, so that redaction of
+# the password's UTF-8 bytes works and non-ASCII text survives. -D
+# properties are never rejected by a JVM, so unknown ones are ignored:
+# sun.std*.encoding is read by Java 17-18, std*.encoding by 19+.
+# file.encoding=UTF-8 is the default from Java 18 (JEP 400) and also
+# sets the charset logback uses for console output on Java 17.
+_JVM_FLAGS = (
+    "-Dfile.encoding=UTF-8",
+    "-Dsun.stdout.encoding=UTF-8",
+    "-Dsun.stderr.encoding=UTF-8",
+    "-Dstdout.encoding=UTF-8",
+    "-Dstderr.encoding=UTF-8",
+)
+
+_PORTALS = {
+    Environment.TEST: "https://wwwdev.ebi.ac.uk/ena/submit/webin/",
+    Environment.PRODUCTION: "https://www.ebi.ac.uk/ena/submit/webin/",
+}
 
 _JAVA_VERSION_RE = re.compile(r'version\s+"(\d+)(?:\.(\d+))?[^"]*"')
+_SEMVER_RE = re.compile(r"\b(\d+\.\d+\.\d+)\b")
 _ACCESSION_RE = re.compile(
     r"The following (\w+) accession was assigned to the submission:\s*"
     r"([A-Za-z0-9_\-]+)"
 )
+_COMPLETED = "The submission has been completed successfully"
 _NOTHING_TO_SUBMIT = "Nothing to submit"
 _TIMESTAMP_RE = re.compile(
     r"^(?:\d{4}-\d{2}-\d{2}[T ])?\d{2}:\d{2}:\d{2}"
@@ -85,7 +120,11 @@ _TIMESTAMP_RE = re.compile(
 )
 _LEVEL_RE = re.compile(r"^(?:ERROR|INFO|WARN(?:ING)?|DEBUG)\s*:\s*")
 _ERROR_RE = re.compile(r"\bERROR\s*:\s*(.+)")
-_UNSAFE_NAME_RE = re.compile(r"[^a-zA-Z0-9\-_.]")
+_JVM_ERROR_RE = re.compile(
+    r"^(?:Error: |Error occurred during initialization of VM"
+    r"|Could not reserve enough space|Invalid maximum heap size"
+    r"|Invalid initial heap size)"
+)
 _EXIT_MEANINGS = {
     1: "Webin-CLI internal error (exit code 1); usually temporary, "
     "worth retrying",
@@ -133,7 +172,7 @@ def jar_url(version: str = WEBIN_CLI_VERSION) -> str:
     Raises:
         ValueError: If ``version`` is not of the form ``X.Y.Z``.
     """
-    if not _VERSION_RE.match(version):
+    if not _VERSION_RE.fullmatch(version):
         raise ValueError(f"Not a Webin-CLI version: {version!r}")
     return f"{_RELEASE_PREFIX}{version}/{_jar_name(version)}"
 
@@ -158,7 +197,8 @@ def resolve_jar(explicit: Path | None = None) -> Path:
     the ``WEBIN_CLI_JAR`` environment variable, then the jar in
     :func:`cache_dir` put there by ``bulk-webincli fetch-jar``. A path
     given explicitly or through the environment must exist; it is never
-    silently skipped.
+    silently skipped, and its version is the user's choice. The cached
+    jar is checked against :data:`WEBIN_CLI_SHA256`.
 
     Args:
         explicit: Path given on the command line, if any.
@@ -167,8 +207,8 @@ def resolve_jar(explicit: Path | None = None) -> Path:
         Path of an existing jar file.
 
     Raises:
-        WebinCliError: If the chosen jar does not exist, or none is
-            available at all.
+        WebinCliError: If the chosen jar does not exist, the cached jar
+            is damaged, or no jar is available at all.
     """
     if explicit is not None:
         path = Path(explicit).expanduser()
@@ -191,6 +231,12 @@ def resolve_jar(explicit: Path | None = None) -> Path:
         return path
     cached = cache_dir() / _jar_name()
     if cached.is_file():
+        if _sha256(cached) != WEBIN_CLI_SHA256:
+            raise WebinCliError(
+                f"The cached Webin-CLI jar at {cached} is damaged (its "
+                "SHA-256 checksum is wrong). Run `bulk-webincli "
+                "fetch-jar` to download it again."
+            )
         return cached
     raise WebinCliError(
         f"Webin-CLI {WEBIN_CLI_VERSION} is not installed. Run "
@@ -244,10 +290,10 @@ def fetch_jar(
 
     The jar is streamed to a temporary file next to the destination,
     its SHA-256 is checked against :data:`WEBIN_CLI_SHA256`, and only
-    then is it renamed into place, so a failed or interrupted download
-    never leaves a broken jar behind. An existing jar with the right
-    checksum is reused unless ``force`` is set; one with a wrong
-    checksum is replaced.
+    then is it renamed into place (mode 0644), so a failed or
+    interrupted download never leaves a broken jar behind. An existing
+    jar with the right checksum is reused unless ``force`` is set; one
+    with a wrong checksum is replaced.
 
     Args:
         dest_dir: Directory to store the jar in; defaults to
@@ -263,21 +309,25 @@ def fetch_jar(
         Path of the verified jar.
 
     Raises:
-        WebinCliError: If the download fails or the checksum is wrong.
+        WebinCliError: If the download or writing it fails, or the
+            checksum is wrong.
     """
     directory = cache_dir() if dest_dir is None else Path(dest_dir)
     dest = directory / _jar_name()
-    if dest.is_file() and not force:
-        if _sha256(dest) == WEBIN_CLI_SHA256:
-            return dest
-        dest.unlink()
     url = jar_url()
-    if not url.startswith(_RELEASE_PREFIX):  # pragma: no cover - constant
-        raise WebinCliError(f"Refusing to download from {url}")
-    directory.mkdir(parents=True, exist_ok=True)
-    handle, tmp_name = tempfile.mkstemp(
-        prefix=f".{_jar_name()}.", suffix=".part", dir=directory
-    )
+    try:
+        if dest.is_file() and not force:
+            if _sha256(dest) == WEBIN_CLI_SHA256:
+                return dest
+            dest.unlink()
+        directory.mkdir(parents=True, exist_ok=True)
+        handle, tmp_name = tempfile.mkstemp(
+            prefix=f".{_jar_name()}.", suffix=".part", dir=directory
+        )
+    except OSError as exc:
+        raise WebinCliError(
+            f"Could not prepare {directory} for the Webin-CLI jar: {exc}"
+        ) from exc
     tmp = Path(tmp_name)
     try:
         with os.fdopen(handle, "wb") as out:
@@ -287,10 +337,15 @@ def fetch_jar(
                 f"The file downloaded from {url} has SHA-256 {digest}, "
                 f"expected {WEBIN_CLI_SHA256}. It was deleted. Try "
                 "`bulk-webincli fetch-jar` again; if this persists, "
-                "download the jar by hand and set "
-                f"{JAR_ENV}."
+                f"download the jar by hand and set {JAR_ENV}."
             )
-        tmp.replace(dest)
+        try:
+            tmp.chmod(0o644)
+            tmp.replace(dest)
+        except OSError as exc:
+            raise WebinCliError(
+                f"Could not save the Webin-CLI jar as {dest}: {exc}"
+            ) from exc
     finally:
         tmp.unlink(missing_ok=True)
     return dest
@@ -314,7 +369,8 @@ def _download(
         Hex SHA-256 digest of the downloaded bytes.
 
     Raises:
-        WebinCliError: On any network or HTTP error.
+        WebinCliError: On any network, HTTP or local write error, with
+            a message saying which of these it was.
     """
     digest = hashlib.sha256()
     try:
@@ -327,15 +383,20 @@ def _download(
                 )
             total = _content_length(response)
             done = 0
-            for chunk in iter(lambda: response.read(_CHUNK), b""):
-                out.write(chunk)
+            while chunk := response.read(_CHUNK):
+                try:
+                    out.write(chunk)
+                except OSError as exc:
+                    raise WebinCliError(
+                        f"Could not write the Webin-CLI jar to disk: {exc}"
+                    ) from exc
                 digest.update(chunk)
                 done += len(chunk)
                 if on_progress is not None:
                     on_progress(done, total)
-    except OSError as exc:
+    except (OSError, http.client.HTTPException) as exc:
         raise WebinCliError(
-            f"Could not download Webin-CLI from {url}: {exc}. Check "
+            f"Could not download Webin-CLI from {url}: {exc!r}. Check "
             "your internet connection, or download the jar by hand "
             f"and set {JAR_ENV}."
         ) from exc
@@ -447,8 +508,9 @@ def jar_version(jar: Path, java: str = "java") -> str | None:
         java: Java executable name or path.
 
     Returns:
-        The last meaningful output line, e.g. ``"11.0.0"``, or None if
-        the jar could not be run.
+        The last ``X.Y.Z`` version found on a non-noise stdout line,
+        e.g. ``"11.0.0"``, or None if the jar could not be run or
+        printed no version.
     """
     try:
         proc = subprocess.run(
@@ -464,12 +526,13 @@ def jar_version(jar: Path, java: str = "java") -> str | None:
         return None
     if proc.returncode != 0:
         return None
-    lines = [
-        line.strip()
-        for line in (proc.stdout + "\n" + proc.stderr).splitlines()
+    versions = [
+        match.group(1)
+        for line in proc.stdout.splitlines()
         if not _is_noise(line)
+        for match in _SEMVER_RE.finditer(line)
     ]
-    return lines[-1] if lines else None
+    return versions[-1] if versions else None
 
 
 # ---------------------------------------------------------------------------
@@ -491,8 +554,9 @@ class WebinCliSettings:
             leaves the JVM default.
         center_name: Optional ``-centerName`` for broker accounts.
         ascp: Use Aspera for uploads (``-ascp``).
-        timeout: Seconds after which a run is stopped and counted as a
-            retryable failure; None means no limit.
+        timeout: Seconds after which a run is stopped; None means no
+            limit. A timed-out validation is worth retrying, a timed
+            out submission is not (it may have reached ENA).
     """
 
     jar: Path
@@ -515,9 +579,12 @@ def build_argv(
 ) -> list[str]:
     """Build the Webin-CLI command line for one manifest.
 
-    The password is not part of the result: Webin-CLI is told with
-    ``-passwordEnv`` to read it from the ``WEBIN_PASSWORD`` environment
-    variable of the child process.
+    The result is ``[java, -Xmx<mem>, <UTF-8 console flags>, -jar, jar,
+    -context=reads, -manifest=…, -inputDir=…, -outputDir=…,
+    -userName=…, -passwordEnv=WEBIN_PASSWORD, -validate|-submit,
+    (-test), (-ascp), (-centerName=…)]``. The password is not part of
+    it: Webin-CLI is told with ``-passwordEnv`` to read it from the
+    ``WEBIN_PASSWORD`` environment variable of the child process.
 
     Args:
         settings: Shared run settings.
@@ -535,13 +602,14 @@ def build_argv(
     """
     argv = [settings.java]
     if settings.java_mem:
-        if not _JAVA_MEM_RE.match(settings.java_mem):
+        if not _JAVA_MEM_RE.fullmatch(settings.java_mem):
             raise WebinCliError(
                 f"Invalid Java memory size {settings.java_mem!r}; use a "
                 "number with an optional k/m/g suffix, e.g. 1g or 512m."
             )
         argv.append(f"-Xmx{settings.java_mem}")
     argv += [
+        *_JVM_FLAGS,
         "-jar",
         str(settings.jar),
         f"-context={_CONTEXT}",
@@ -569,14 +637,77 @@ def build_argv(
 def _safe_name(name: str) -> str:
     """Return the directory name Webin-CLI uses for a manifest NAME.
 
+    Mirrors ``WebinCli.getSafeOutputDir`` in the 11.0.0 jar.
+
     Args:
         name: The manifest ``NAME``.
 
     Returns:
         ``name`` with each character outside ``[a-zA-Z0-9-_.]``
-        replaced by ``_``, as Webin-CLI does.
+        replaced by ``_``, runs of ``_`` collapsed to one, and leading
+        and trailing ``_`` removed unless nothing else is left.
     """
-    return _UNSAFE_NAME_RE.sub("_", name)
+    safe = re.sub(r"[^a-zA-Z0-9\-_.]", "_", name)
+    safe = re.sub(r"_+", "_", safe)
+    safe = re.sub(r"^_+(?=[^_])", "", safe)
+    return re.sub(r"(?<=[^_])_+$", "", safe)
+
+
+@dataclass(frozen=True)
+class _Receipt:
+    """Contents of an ENA ``receipt.xml``.
+
+    Attributes:
+        accessions: Accessions keyed by lower-case element name.
+        infos: ``INFO`` messages.
+        errors: ``ERROR`` messages.
+        success: The ``success`` attribute (None if absent).
+    """
+
+    accessions: dict[str, str] = field(default_factory=dict)
+    infos: list[str] = field(default_factory=list)
+    errors: list[str] = field(default_factory=list)
+    success: bool | None = None
+
+
+def _read_receipt(path: Path) -> _Receipt | None:
+    """Parse an ENA ``receipt.xml``.
+
+    Args:
+        path: The receipt file.
+
+    Returns:
+        The receipt, or None if it is missing or not valid XML.
+    """
+    try:
+        # Webin-CLI's own local output; the stdlib parser does not
+        # resolve external entities.
+        root = ET.parse(path).getroot()  # noqa: S314
+    except (OSError, ET.ParseError):
+        return None
+    accessions: dict[str, str] = {}
+    for element in root:
+        accession = (element.get("accession") or "").strip()
+        if not accession:
+            continue
+        kind = element.tag.lower()
+        key, n = kind, 1
+        while key in accessions:
+            n += 1
+            key = f"{kind}_{n}"
+        accessions[key] = accession
+    infos: list[str] = []
+    errors: list[str] = []
+    for messages in root.iter("MESSAGES"):
+        for message in messages:
+            text = " ".join((message.text or "").split())
+            if text and message.tag == "ERROR":
+                errors.append(text)
+            elif text and message.tag == "INFO":
+                infos.append(text)
+    flag = (root.get("success") or "").strip().lower()
+    success = {"true": True, "false": False}.get(flag)
+    return _Receipt(accessions, infos, errors, success)
 
 
 def parse_receipt(
@@ -594,35 +725,10 @@ def parse_receipt(
         suffixes. A missing or unreadable receipt gives empty results;
         this function never raises.
     """
-    accessions: dict[str, str] = {}
-    infos: list[str] = []
-    errors: list[str] = []
-    try:
-        # Webin-CLI's own local output; the stdlib parser does not
-        # resolve external entities.
-        root = ET.parse(path).getroot()  # noqa: S314
-    except (OSError, ET.ParseError):
-        return accessions, infos, errors
-    for element in root:
-        accession = (element.get("accession") or "").strip()
-        if not accession:
-            continue
-        kind = element.tag.lower()
-        key, n = kind, 1
-        while key in accessions:
-            n += 1
-            key = f"{kind}_{n}"
-        accessions[key] = accession
-    for messages in root.iter("MESSAGES"):
-        for message in messages:
-            text = " ".join((message.text or "").split())
-            if not text:
-                continue
-            if message.tag == "ERROR":
-                errors.append(text)
-            elif message.tag == "INFO":
-                infos.append(text)
-    return accessions, infos, errors
+    receipt = _read_receipt(path)
+    if receipt is None:
+        return {}, [], []
+    return receipt.accessions, receipt.infos, receipt.errors
 
 
 def _clean(line: str) -> str:
@@ -638,6 +744,24 @@ def _clean(line: str) -> str:
     return _LEVEL_RE.sub("", text, count=1).strip()
 
 
+def _error_message(line: str) -> str | None:
+    """Return the message of an ``ERROR:`` line, if it is one.
+
+    Args:
+        line: One output or report line.
+
+    Returns:
+        The message without prefixes, or None for other lines and
+        logback noise.
+    """
+    if _is_noise(line):
+        return None
+    match = _ERROR_RE.search(line)
+    if match and match.group(1).strip():
+        return match.group(1).strip()
+    return None
+
+
 def _error_lines(lines: Iterable[str]) -> list[str]:
     """Extract the messages of ``ERROR:`` lines, skipping noise.
 
@@ -647,45 +771,24 @@ def _error_lines(lines: Iterable[str]) -> list[str]:
     Returns:
         The error messages without prefixes, in order.
     """
-    found = []
-    for line in lines:
-        if _is_noise(line):
-            continue
-        match = _ERROR_RE.search(line)
-        if match and match.group(1).strip():
-            found.append(match.group(1).strip())
-    return found
+    return [m for m in map(_error_message, lines) if m is not None]
 
 
-def _read_lines(path: Path) -> list[str]:
-    """Read a text file's lines, tolerating errors.
-
-    Args:
-        path: File to read.
-
-    Returns:
-        Its lines, or an empty list if it cannot be read.
-    """
-    try:
-        return path.read_text(encoding="utf-8", errors="replace").splitlines()
-    except OSError:
-        return []
-
-
-def _dedupe_and_cap(messages: Iterable[str]) -> list[str]:
+def _dedupe_and_cap(messages: Iterable[str], dropped: int = 0) -> list[str]:
     """Remove repeated messages and cap the list length.
 
     Args:
         messages: Messages, most useful first.
+        dropped: Further messages already discarded upstream.
 
     Returns:
         At most :data:`_MAX_ERRORS` distinct messages, followed by a
         ``"... and N more"`` line if some were dropped.
     """
     unique = list(dict.fromkeys(m for m in messages if m))
-    if len(unique) <= _MAX_ERRORS:
+    extra = max(len(unique) - _MAX_ERRORS, 0) + dropped
+    if not extra:
         return unique
-    extra = len(unique) - _MAX_ERRORS
     return [*unique[:_MAX_ERRORS], f"... and {extra} more (see the log)"]
 
 
@@ -706,12 +809,73 @@ def _exit_meaning(code: int) -> str:
 
 
 # ---------------------------------------------------------------------------
+# Password redaction
+# ---------------------------------------------------------------------------
+
+
+def _secret_texts(credentials: Credentials) -> list[str]:
+    """Return text forms of the password that must never be shown.
+
+    Args:
+        credentials: The Webin account.
+
+    Returns:
+        The password, its URL-quoted forms and the base64 of the
+        password and of ``user:password`` (with and without padding),
+        longest first. Empty if the password is empty.
+    """
+    password = credentials.password
+    if not password:
+        return []
+    forms = {
+        password,
+        urllib.parse.quote(password, safe=""),
+        urllib.parse.quote_plus(password),
+    }
+    for raw in (password, f"{credentials.username}:{password}"):
+        data = raw.encode("utf-8")
+        for encoded in (
+            base64.b64encode(data).decode("ascii"),
+            base64.urlsafe_b64encode(data).decode("ascii"),
+        ):
+            forms.add(encoded)
+            forms.add(encoded.rstrip("="))
+    return sorted((f for f in forms if f), key=len, reverse=True)
+
+
+def _secret_bytes(credentials: Credentials) -> list[bytes]:
+    """Return byte forms of the password that must never be logged.
+
+    Args:
+        credentials: The Webin account.
+
+    Returns:
+        UTF-8 bytes of every :func:`_secret_texts` form, plus the
+        password in the locale encodings and Latin-1, longest first.
+    """
+    forms = {text.encode("utf-8") for text in _secret_texts(credentials)}
+    if credentials.password:
+        encodings = {
+            locale.getpreferredencoding(False),
+            locale.getencoding(),
+            "latin-1",
+        }
+        for encoding in encodings:
+            with contextlib.suppress(UnicodeError, LookupError):
+                forms.add(credentials.password.encode(encoding))
+    return sorted((f for f in forms if f), key=len, reverse=True)
+
+
+# ---------------------------------------------------------------------------
 # Running one manifest
 # ---------------------------------------------------------------------------
 
 
-def _signal_group(proc: subprocess.Popen[str], sig: int) -> None:
+def _signal_group(proc: subprocess.Popen[bytes], sig: int) -> None:
     """Send a signal to a child's whole process group.
+
+    Only called while the child (the group leader) has not been
+    reaped, so its pid and process group id cannot have been reused.
 
     Args:
         proc: A child started in its own session.
@@ -721,11 +885,177 @@ def _signal_group(proc: subprocess.Popen[str], sig: int) -> None:
         os.killpg(proc.pid, sig)
 
 
+def _has_exited(proc: subprocess.Popen[bytes]) -> bool:
+    """Whether the child has exited, without reaping it.
+
+    Leaving the child unreaped keeps its pid and process group id
+    reserved, so the group can still be signalled safely afterwards.
+
+    Args:
+        proc: The child.
+
+    Returns:
+        True once the child has exited.
+    """
+    if proc.returncode is not None:
+        return True
+    if not hasattr(os, "waitid"):  # pragma: no cover - not on Linux
+        return proc.poll() is not None
+    try:
+        flags = os.WEXITED | os.WNOHANG | os.WNOWAIT
+        return os.waitid(os.P_PID, proc.pid, flags) is not None
+    except ChildProcessError:  # pragma: no cover - reaped elsewhere
+        return True
+
+
+class _Log:
+    """Best-effort log file: write errors are recorded, never raised.
+
+    Attributes:
+        path: The log file.
+        error: The first error met, if any.
+        exists: Whether the file could be opened at all.
+    """
+
+    def __init__(self, path: Path, *, append: bool) -> None:
+        """Open the log.
+
+        Args:
+            path: Log file.
+            append: Append (a retry) instead of starting a new file.
+        """
+        self.path = path
+        self.error: OSError | None = None
+        self.exists = False
+        self._lock = threading.Lock()
+        self._handle: IO[str] | None = None
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            self._handle = path.open(
+                "a" if append else "w", encoding="utf-8", errors="replace"
+            )
+            self.exists = True
+        except OSError as exc:
+            self.error = exc
+
+    def write(self, text: str) -> None:
+        """Write and flush text; give up quietly after the first error.
+
+        Args:
+            text: Already redacted text.
+        """
+        with self._lock:
+            if self._handle is None:
+                return
+            try:
+                self._handle.write(text)
+                self._handle.flush()
+            except (OSError, ValueError) as exc:
+                self.error = (
+                    exc if isinstance(exc, OSError) else OSError(str(exc))
+                )
+                self._close()
+
+    def close(self) -> None:
+        """Close the file."""
+        with self._lock:
+            self._close()
+
+    def _close(self) -> None:
+        """Close the file; the caller holds the lock."""
+        if self._handle is not None:
+            try:
+                self._handle.close()
+            except OSError as exc:
+                self.error = self.error or exc
+            self._handle = None
+
+    def note(self) -> str | None:
+        """Return a note for the result if the log is incomplete.
+
+        Returns:
+            A message naming the file and the error, or None.
+        """
+        if self.error is None:
+            return None
+        return (
+            f"The log file {self.path} is incomplete: it could not be "
+            f"written ({self.error})."
+        )
+
+
+@dataclass
+class _Capture:
+    """What the task remembers of Webin-CLI's output, bounded in size.
+
+    Attributes:
+        tail: The last non-noise redacted lines.
+        errors: Messages of ``ERROR:`` lines (at most
+            :data:`_MAX_STORED_ERRORS`).
+        dropped: ``ERROR:`` lines not stored because of the cap.
+        jvm_errors: Lines in which the Java launcher reports it could
+            not start.
+        accessions: Accessions announced on stdout (from raw lines).
+        completed: The "completed successfully" message was seen.
+        nothing_to_submit: The "Nothing to submit" message was seen.
+    """
+
+    tail: deque[str] = field(default_factory=lambda: deque(maxlen=_TAIL_KEEP))
+    errors: list[str] = field(default_factory=list)
+    dropped: int = 0
+    jvm_errors: list[str] = field(default_factory=list)
+    accessions: dict[str, str] = field(default_factory=dict)
+    completed: bool = False
+    nothing_to_submit: bool = False
+
+    def raw(self, line: str) -> None:
+        """Look for success evidence in an unredacted line.
+
+        Done before redaction so a short password cannot corrupt an
+        accession. Nothing from here is shown except accessions.
+
+        Args:
+            line: The unredacted line.
+        """
+        for match in _ACCESSION_RE.finditer(line):
+            self.accessions.setdefault(match.group(1).lower(), match.group(2))
+        if _COMPLETED in line:
+            self.completed = True
+        if _NOTHING_TO_SUBMIT in line:
+            self.nothing_to_submit = True
+
+    def line(self, line: str) -> None:
+        """Remember a redacted line.
+
+        Args:
+            line: The redacted line, without its newline.
+        """
+        if _is_noise(line):
+            return
+        self.tail.append(line)
+        message = _error_message(line)
+        if message is not None:
+            if len(self.errors) < _MAX_STORED_ERRORS:
+                self.errors.append(message)
+            else:
+                self.dropped += 1
+        stripped = line.strip()
+        if (
+            _JVM_ERROR_RE.match(stripped)
+            and len(self.jvm_errors) < _MAX_JVM_ERRORS
+        ):
+            self.jvm_errors.append(stripped)
+
+
 class WebinCliTask:
     """Validate or submit one manifest with Webin-CLI.
 
     Implements the :class:`~ena_bulk_webincli.core.task.Task` protocol.
-    Each task must have its own ``output_dir`` and ``log_path``.
+    Each task must have its own ``output_dir`` and ``log_path``. The
+    same task object may be run again (a retry): its log is then
+    appended to, and Webin-CLI receipts and reports left by earlier
+    attempts are moved to ``<output_dir>/previous-attempts/`` before
+    each launch, so only this attempt's files are read.
 
     Attributes:
         object_type: Kind of object, e.g. ``"reads"``.
@@ -756,7 +1086,7 @@ class WebinCliTask:
             input_dir: Directory the manifest's file paths are relative
                 to.
             output_dir: Webin-CLI output directory used by this task
-                only (Webin-CLI writes a shared log in its root).
+                only (Webin-CLI keeps per-folder state in its root).
             log_path: File to receive the full output.
             row: 1-based sheet row, copied into the result.
             object_type: Copied into the result.
@@ -772,7 +1102,10 @@ class WebinCliTask:
         self.object_type = object_type
         self._lock = threading.Lock()
         self._cancel = threading.Event()
-        self._proc: subprocess.Popen[str] | None = None
+        self._launches = 0
+        self._secret_texts = _secret_texts(settings.credentials)
+        self._secret_bytes = _secret_bytes(settings.credentials)
+        self._hold = max((len(s) for s in self._secret_bytes), default=1) - 1
 
     # -- public API --------------------------------------------------------
 
@@ -781,10 +1114,10 @@ class WebinCliTask:
 
         A task that has not started yet will not start. A running
         Webin-CLI process group is sent SIGTERM, then SIGKILL after a
-        grace period, by the thread executing :meth:`run`.
+        grace period, by the thread executing :meth:`run`. If Webin-CLI
+        finishes before it is stopped, its real result is kept.
         """
-        with self._lock:
-            self._cancel.set()
+        self._cancel.set()
 
     def run(self) -> TaskResult:
         """Run Webin-CLI and report what happened.
@@ -804,18 +1137,18 @@ class WebinCliTask:
         try:
             return self._execute(start)
         except (OSError, WebinCliError) as exc:
-            # e.g. an unwritable output directory or a bad --java-mem
+            # e.g. an unusable output directory or a bad --java-mem
             return self._result(
                 Status.FAILED,
                 start,
                 errors=[f"Could not run Webin-CLI: {exc}"],
-                log=self.log_path.is_file(),
+                log=self.log_path.exists(),
             )
 
-    # -- helpers -----------------------------------------------------------
+    # -- redaction ---------------------------------------------------------
 
     def _redact(self, text: str) -> str:
-        """Replace the password with a placeholder.
+        """Replace every text form of the password with a placeholder.
 
         Args:
             text: Any text that may be logged or shown.
@@ -823,10 +1156,36 @@ class WebinCliTask:
         Returns:
             ``text`` without the password in it.
         """
-        password = self.settings.credentials.password
-        if password and password in text:
-            return text.replace(password, _REDACTED)
+        for secret in self._secret_texts:
+            text = text.replace(secret, _REDACTED)
         return text
+
+    def _redact_bytes(self, data: bytes) -> bytes:
+        """Replace every byte form of the password with a placeholder.
+
+        Args:
+            data: Raw output.
+
+        Returns:
+            ``data`` without the password in it.
+        """
+        for secret in self._secret_bytes:
+            data = data.replace(secret, _REDACTED.encode())
+        return data
+
+    # -- result ------------------------------------------------------------
+
+    def _portal_hint(self) -> str:
+        """Tell the user where to check the true state of a submission.
+
+        Returns:
+            A sentence naming the log and the Webin portal.
+        """
+        return (
+            f"Check the log ({self.log_path}) and the Webin portal "
+            f"({_PORTALS[self.settings.environment]}) before submitting "
+            "this row again."
+        )
 
     def _result(
         self,
@@ -850,7 +1209,7 @@ class WebinCliTask:
             notes: Informational messages.
             retryable: Whether a retry may help.
             attempts: Number of Webin-CLI launches (0 or 1).
-            log: Whether the log file was written.
+            log: Whether the log file exists.
 
         Returns:
             The result.
@@ -861,26 +1220,115 @@ class WebinCliTask:
             status=status,
             accessions=dict(accessions or {}),
             errors=[self._redact(m) for m in errors or []],
-            notes=[self._redact(m) for m in notes or []],
+            notes=list(dict.fromkeys(self._redact(m) for m in notes or [])),
             log_path=self.log_path if log else None,
             duration=time.monotonic() - start,
             attempts=attempts,
             retryable=retryable,
             row=self.row,
+            environment=self.settings.environment,
         )
 
-    def _write(self, log: IO[str], text: str) -> None:
-        """Write redacted text to the log and flush it.
+    # -- files -------------------------------------------------------------
+
+    def _run_dir(self) -> Path | None:
+        """Return Webin-CLI's directory for this manifest, if known.
+
+        Returns:
+            ``<output_dir>/reads/<safe name>`` if it exists, else the
+            only subdirectory of ``<output_dir>/reads`` if there is
+            exactly one, else None.
+        """
+        context_dir = self.output_dir / _CONTEXT
+        expected = context_dir / _safe_name(self.alias)
+        if expected.is_dir():
+            return expected
+        if not context_dir.is_dir():
+            return None
+        subdirs = [p for p in context_dir.iterdir() if p.is_dir()]
+        return subdirs[0] if len(subdirs) == 1 else None
+
+    def _set_aside_old_output(self) -> None:
+        """Move receipts and reports of earlier attempts out of the way.
+
+        Moving (rather than trusting modification times, whose
+        granularity is up to seconds on some file systems) guarantees
+        that every receipt and report read afterwards was written by
+        the attempt about to start. Webin-CLI's own state files
+        (``submit.json``, ``validate.json``) are left alone.
+        """
+        context_dir = self.output_dir / _CONTEXT
+        if not context_dir.is_dir():
+            return
+        old = [
+            *context_dir.glob("*/validate/**/*.report"),
+            *context_dir.glob("*/submit/receipt.xml"),
+        ]
+        old = sorted(p for p in old if p.is_file())
+        if not old:
+            return
+        parent = self.output_dir / _PREVIOUS_DIR
+        parent.mkdir(exist_ok=True)
+        stamp = datetime.now().strftime("%Y%m%dT%H%M%S")
+        target_dir = Path(tempfile.mkdtemp(prefix=f"{stamp}-", dir=parent))
+        for path in old:
+            target = target_dir / path.relative_to(self.output_dir)
+            target.parent.mkdir(parents=True, exist_ok=True)
+            path.replace(target)
+
+    def _file_errors(self, path: Path, offset: int = 0) -> list[str]:
+        """Collect ``ERROR:`` messages from a report file.
 
         Args:
-            log: Open log file.
-            text: Text to write.
+            path: Report file.
+            offset: Byte offset to start at (ignored if the file is now
+                shorter, i.e. was replaced).
+
+        Returns:
+            Redacted error messages, at most
+            :data:`_MAX_STORED_ERRORS`.
         """
-        log.write(self._redact(text))
-        log.flush()
+        errors: list[str] = []
+        try:
+            with path.open("rb") as handle:
+                if offset <= path.stat().st_size:
+                    handle.seek(offset)
+                while len(errors) < _MAX_STORED_ERRORS:
+                    raw = handle.readline(_MAX_LINE)
+                    if not raw:
+                        break
+                    text = self._redact_bytes(raw).decode("utf-8", "replace")
+                    message = _error_message(text)
+                    if message is not None:
+                        errors.append(message)
+        except OSError:
+            pass
+        return errors
+
+    def _report_errors(self, run_dir: Path | None, offset: int) -> list[str]:
+        """Collect errors from this attempt's Webin-CLI report files.
+
+        Args:
+            run_dir: Webin-CLI's directory for this manifest.
+            offset: Size of ``webin-cli.report`` before the launch.
+
+        Returns:
+            Errors from the validation reports, then from the part of
+            ``webin-cli.report`` written by this attempt.
+        """
+        errors: list[str] = []
+        if run_dir is not None:
+            for report in sorted((run_dir / "validate").glob("**/*.report")):
+                errors += self._file_errors(report)
+        errors += self._file_errors(
+            self.output_dir / "webin-cli.report", offset
+        )
+        return errors
+
+    # -- execution ---------------------------------------------------------
 
     def _execute(self, start: float) -> TaskResult:
-        """Launch Webin-CLI, wait for it and interpret the outcome.
+        """Launch Webin-CLI, supervise it and interpret the outcome.
 
         Args:
             start: ``time.monotonic()`` when the run began.
@@ -896,26 +1344,34 @@ class WebinCliTask:
             output_dir=self.output_dir,
         )
         self.output_dir.mkdir(parents=True, exist_ok=True)
-        self.log_path.parent.mkdir(parents=True, exist_ok=True)
+        self._set_aside_old_output()
+        webin_log = self.output_dir / "webin-cli.report"
+        offset = webin_log.stat().st_size if webin_log.is_file() else 0
         env = dict(os.environ)
         env[PASSWORD_ENV] = self.settings.credentials.password
-        lines: list[str] = []
-        with self.log_path.open("w", encoding="utf-8") as log:
-            self._write(
-                log,
-                f"# bulk-webincli: Webin-CLI {self.mode} of "
-                f"{self.alias!r}\n"
-                f"# started: {datetime.now().astimezone().isoformat()}\n"
-                f"# command: {shlex.join(argv)}\n\n",
+        with self._lock:
+            self._launches += 1
+            attempt = self._launches
+        log = _Log(self.log_path, append=attempt > 1)
+        capture = _Capture()
+        try:
+            log.write(
+                self._redact(
+                    f"# bulk-webincli: Webin-CLI {self.mode} of "
+                    f"{self.alias!r}, attempt {attempt}\n"
+                    f"# started: {datetime.now().astimezone().isoformat()}"
+                    f"\n# command: {shlex.join(argv)}\n\n"
+                )
             )
             with self._lock:
                 if self._cancel.is_set():
-                    self._write(log, "# cancelled before start\n")
+                    log.write("# cancelled before start\n")
                     return self._result(
                         Status.CANCELLED,
                         start,
                         errors=["Cancelled before Webin-CLI was started."],
                         attempts=0,
+                        log=log.exists,
                     )
                 try:
                     proc = subprocess.Popen(
@@ -924,9 +1380,6 @@ class WebinCliTask:
                         stdout=subprocess.PIPE,
                         stderr=subprocess.STDOUT,
                         env=env,
-                        text=True,
-                        encoding="utf-8",
-                        errors="replace",
                         start_new_session=True,
                     )
                 except OSError as exc:
@@ -935,219 +1388,357 @@ class WebinCliTask:
                         f"{exc.strerror or exc}. Install Java {MIN_JAVA} "
                         "or newer, or check the java path."
                     )
-                    self._write(log, f"# {message}\n")
-                    return self._result(Status.FAILED, start, errors=[message])
-                self._proc = proc
-            reader = threading.Thread(
-                target=self._pump,
-                args=(proc, log, lines),
-                name=f"webin-cli-output-{self.alias}",
-                daemon=True,
+                    log.write(self._redact(f"# {message}\n"))
+                    return self._result(
+                        Status.FAILED, start, errors=[message], log=log.exists
+                    )
+            code, stopped = self._supervise(proc, log, capture, start)
+            log.write(
+                self._redact(
+                    f"\n# finished: {datetime.now().astimezone().isoformat()}"
+                    f" exit code {code}"
+                    f"{f' ({stopped})' if stopped else ''}\n"
+                )
             )
-            reader.start()
-            stopped = self._wait(proc, start)
-            reader.join(_READER_JOIN)
-            code = proc.returncode
-            self._write(
-                log,
-                f"\n# finished: {datetime.now().astimezone().isoformat()}"
-                f" exit code {code}"
-                f"{f' ({stopped})' if stopped else ''}\n",
-            )
-        return self._interpret(code, stopped, list(lines), start)
+        finally:
+            log.close()
+        notes = [n for n in (log.note(),) if n]
+        result = self._interpret(code, stopped, capture, offset, notes, start)
+        if not log.exists:
+            result.log_path = None
+        return result
 
-    def _pump(
+    def _supervise(
         self,
-        proc: subprocess.Popen[str],
-        log: IO[str],
-        lines: list[str],
-    ) -> None:
-        """Copy the child's output to the log and keep it in memory.
+        proc: subprocess.Popen[bytes],
+        log: _Log,
+        capture: _Capture,
+        start: float,
+    ) -> tuple[int, str | None]:
+        """Drain the child's output and wait for it, whatever happens.
 
         Args:
-            proc: The running child.
-            log: Open log file.
-            lines: List to append redacted output lines to.
-        """
-        if proc.stdout is None:  # pragma: no cover - always a pipe
-            return
-        try:
-            for raw in proc.stdout:
-                clean = self._redact(raw)
-                lines.append(clean.rstrip("\r\n"))
-                log.write(clean)
-                log.flush()
-        except (OSError, ValueError):  # pragma: no cover - log closed
-            # A leftover grandchild kept the pipe open after the run
-            # was finished and the log closed; nothing more to record.
-            return
-
-    def _wait(self, proc: subprocess.Popen[str], start: float) -> str | None:
-        """Wait for the child, stopping it on cancel or timeout.
-
-        Args:
-            proc: The running child.
+            proc: The child, just started.
+            log: Log to copy the output to.
+            capture: Where to remember the output.
             start: ``time.monotonic()`` when the run began.
 
         Returns:
-            ``"cancelled"`` or ``"timeout"`` if the child had to be
-            stopped, else None.
+            ``(return code, stopped)`` where ``stopped`` is
+            ``"cancelled"`` or ``"timeout"`` if we had to stop it.
         """
-        timeout = self.settings.timeout
-        deadline = None if timeout is None else start + timeout
-        while proc.poll() is None:
-            if self._cancel.wait(_POLL_INTERVAL):
-                self._stop(proc)
-                return "cancelled"
-            if deadline is not None and time.monotonic() >= deadline:
-                self._stop(proc)
-                return "timeout"
-        return None
+        assert proc.stdout is not None  # noqa: S101 - stdout=PIPE
+        stream = proc.stdout
+        reader = threading.Thread(
+            target=self._pump,
+            args=(stream, log, capture),
+            name=f"webin-cli-output-{self.alias}",
+            daemon=True,
+        )
+        stopped = None
+        try:
+            reader.start()
+            stopped = self._wait(proc, reader, start)
+            reader.join(_READER_JOIN)
+            if reader.is_alive():
+                # A leftover process in the group still holds the pipe.
+                # The leader is not reaped yet, so the group id is safe.
+                _signal_group(proc, signal.SIGKILL)
+                reader.join(_READER_JOIN)
+        finally:
+            if not _has_exited(proc):
+                _signal_group(proc, signal.SIGKILL)
+            proc.wait()
+            if reader.ident is None:
+                stream.close()
+        return proc.returncode, stopped
 
-    @staticmethod
-    def _stop(proc: subprocess.Popen[str]) -> None:
-        """Terminate the child's process group, killing it if needed.
+    def _pump(self, stream: IO[bytes], log: _Log, capture: _Capture) -> None:
+        """Copy the child's output to the log, redacted, until EOF.
+
+        Keeps reading even if the log cannot be written, so the child
+        never blocks on a full pipe. Very long lines are processed in
+        pieces, holding back enough bytes that a password split across
+        two pieces is still redacted. Closes ``stream`` at the end.
+
+        Args:
+            stream: The child's combined stdout and stderr.
+            log: Log file.
+            capture: Where to remember the output.
+        """
+        pending = b""
+        try:
+            while chunk := stream.readline(_MAX_LINE):
+                data, pending = pending + chunk, b""
+                if len(chunk) == _MAX_LINE and not chunk.endswith(b"\n"):
+                    redacted = self._redact_bytes(data)
+                    cut = max(len(redacted) - self._hold, 0)
+                    pending = redacted[cut:]
+                    self._emit(redacted[:cut], log, capture, redacted=True)
+                else:
+                    self._emit(data, log, capture)
+            if pending:
+                self._emit(pending, log, capture, redacted=True)
+        except (OSError, ValueError):  # pragma: no cover - pipe closed
+            pass
+        finally:
+            with contextlib.suppress(OSError):
+                stream.close()
+
+    def _emit(
+        self,
+        data: bytes,
+        log: _Log,
+        capture: _Capture,
+        *,
+        redacted: bool = False,
+    ) -> None:
+        """Process one piece of output.
+
+        Args:
+            data: Output bytes, normally one complete line.
+            log: Log file.
+            capture: Where to remember the output.
+            redacted: ``data`` is an already redacted piece of an
+                overlong line (not searched for evidence).
+        """
+        if not redacted:
+            capture.raw(data.decode("utf-8", "replace"))
+            data = self._redact_bytes(data)
+        text = data.decode("utf-8", "replace")
+        log.write(text)
+        capture.line(text.rstrip("\r\n"))
+
+    def _wait(
+        self,
+        proc: subprocess.Popen[bytes],
+        reader: threading.Thread,
+        start: float,
+    ) -> str | None:
+        """Wait until the child exits, stopping it on cancel or timeout.
+
+        The child is left unreaped so its group can still be signalled.
 
         Args:
             proc: The running child.
+            reader: The thread draining its output.
+            start: ``time.monotonic()`` when the run began.
+
+        Returns:
+            ``"cancelled"`` or ``"timeout"`` if we stopped the child,
+            None if it exited by itself.
+        """
+        timeout = self.settings.timeout
+        deadline = None if timeout is None else start + timeout
+        while not _has_exited(proc):
+            cancelled = self._cancel.wait(_POLL_INTERVAL)
+            expired = deadline is not None and time.monotonic() >= deadline
+            if (cancelled or expired) and not _has_exited(proc):
+                self._stop(proc, reader)
+                return "cancelled" if cancelled else "timeout"
+        return None
+
+    @staticmethod
+    def _stop(proc: subprocess.Popen[bytes], reader: threading.Thread) -> None:
+        """Terminate the child's process group, killing what remains.
+
+        Sends SIGTERM to the group, waits up to :data:`_KILL_GRACE`
+        seconds for the leader to exit and the output pipe to close,
+        then sends SIGKILL to the group to remove anything left (also
+        members that outlived the leader). The leader is not reaped
+        here, so its group id cannot have been reused.
+
+        Args:
+            proc: The running child.
+            reader: The thread draining its output.
         """
         _signal_group(proc, signal.SIGTERM)
-        try:
-            proc.wait(timeout=_KILL_GRACE)
-        except subprocess.TimeoutExpired:
-            _signal_group(proc, signal.SIGKILL)
-            proc.wait()
+        deadline = time.monotonic() + _KILL_GRACE
+        while time.monotonic() < deadline and (
+            not _has_exited(proc) or reader.is_alive()
+        ):
+            time.sleep(_POLL_INTERVAL)
+        _signal_group(proc, signal.SIGKILL)
+        while not _has_exited(proc):
+            time.sleep(_POLL_INTERVAL)
 
-    def _run_dir(self) -> Path:
-        """Return Webin-CLI's directory for this manifest.
-
-        Returns:
-            ``<output_dir>/reads/<safe name>``.
-        """
-        return self.output_dir / _CONTEXT / _safe_name(self.alias)
-
-    def _receipt(self) -> Path | None:
-        """Find the submit receipt written by Webin-CLI, if any.
-
-        Returns:
-            The expected ``submit/receipt.xml`` if present, else any
-            receipt under the output directory, else None.
-        """
-        expected = self._run_dir() / "submit" / "receipt.xml"
-        if expected.is_file():
-            return expected
-        found = sorted(self.output_dir.glob("*/*/submit/receipt.xml"))
-        return found[0] if found else None
-
-    def _report_errors(self) -> list[str]:
-        """Collect ERROR lines from Webin-CLI's report files.
-
-        Returns:
-            Errors from the validation reports, then from
-            ``webin-cli.report``.
-        """
-        reports = sorted(self._run_dir().glob("validate/**/*.report"))
-        if not reports:
-            reports = sorted(self.output_dir.glob("*/*/validate/**/*.report"))
-        reports.append(self.output_dir / "webin-cli.report")
-        errors = []
-        for report in reports:
-            errors += _error_lines(
-                self._redact(x) for x in _read_lines(report)
-            )
-        return errors
+    # -- interpretation ----------------------------------------------------
 
     def _interpret(
         self,
         code: int,
         stopped: str | None,
-        lines: list[str],
+        capture: _Capture,
+        offset: int,
+        notes: list[str],
         start: float,
     ) -> TaskResult:
-        """Turn the exit code and output files into a result.
+        """Turn the exit code, output and files into a result.
+
+        The real outcome comes first: a run that finished (exit 0, or
+        a failure before we signalled it) keeps its result even if a
+        cancel arrived; only a run we actually stopped is CANCELLED.
 
         Args:
             code: Return code of the child.
-            stopped: Why the child was stopped by us, if it was.
-            lines: Redacted output lines.
+            stopped: Why we stopped the child, if we did.
+            capture: Remembered output.
+            offset: Size of ``webin-cli.report`` before the launch.
+            notes: Notes collected so far.
             start: ``time.monotonic()`` when the run began.
 
         Returns:
             The outcome.
         """
-        accessions: dict[str, str] = {}
-        receipt_errors: list[str] = []
-        notes: list[str] = []
-        # Only a submit writes a receipt; ignore stale ones otherwise.
-        receipt = self._receipt() if self.mode is Mode.SUBMIT else None
+        run_dir = self._run_dir()
+        receipt = None
+        if self.mode is Mode.SUBMIT and run_dir is not None:
+            receipt = _read_receipt(run_dir / "submit" / "receipt.xml")
         if receipt is not None:
-            accessions, infos, receipt_errors = parse_receipt(receipt)
-            notes += infos
-        if stopped == "cancelled" or (self._cancel.is_set() and code != 0):
-            return self._result(
-                Status.CANCELLED,
-                start,
-                errors=["Cancelled while Webin-CLI was running."],
-                notes=notes,
+            notes += receipt.infos
+        if self._cancel.is_set() and (code == 0 or stopped is None):
+            notes.append(
+                "A cancel was requested, but Webin-CLI had already "
+                "finished; this is its real result."
             )
         if code == 0:
-            return self._success(accessions, notes, lines, start)
+            return self._success(receipt, capture, notes, start)
+        if stopped == "cancelled":
+            message = "Cancelled while Webin-CLI was running."
+            if self.mode is Mode.SUBMIT:
+                message = (
+                    "Cancelled while Webin-CLI was submitting; whether "
+                    "ENA received the submission is unknown. "
+                    + self._portal_hint()
+                )
+            return self._result(
+                Status.CANCELLED, start, errors=[message], notes=notes
+            )
         if stopped == "timeout":
-            errors = [
-                f"Webin-CLI did not finish within "
-                f"{self.settings.timeout:g} s and was stopped."
-            ]
-        else:
-            errors = [
-                *self._report_errors(),
-                *receipt_errors,
-                *_error_lines(lines),
-            ]
-            if not errors:
-                tail = [_clean(x) for x in lines if not _is_noise(x)]
-                errors = [_exit_meaning(code), *tail[-_TAIL_LINES:]]
+            return self._timed_out(notes, start)
+        if code == 1 and capture.jvm_errors:
+            return self._result(
+                Status.FAILED,
+                start,
+                errors=[
+                    "Java could not start Webin-CLI: " + capture.jvm_errors[0],
+                    *capture.jvm_errors[1:],
+                ],
+                notes=notes,
+            )
+        errors = [
+            *self._report_errors(run_dir, offset),
+            *(receipt.errors if receipt else []),
+            *capture.errors,
+        ]
+        if not errors:
+            tail = [_clean(x) for x in capture.tail]
+            errors = [_exit_meaning(code), *tail[-_TAIL_LINES:]]
         return self._result(
             Status.FAILED,
             start,
-            errors=_dedupe_and_cap(errors),
+            errors=_dedupe_and_cap(errors, capture.dropped),
             notes=notes,
-            retryable=stopped == "timeout" or code not in (2, 3),
+            retryable=code not in (2, 3),
+        )
+
+    def _timed_out(self, notes: list[str], start: float) -> TaskResult:
+        """Build the result of a run stopped by the timeout.
+
+        Args:
+            notes: Notes collected so far.
+            start: ``time.monotonic()`` when the run began.
+
+        Returns:
+            FAILED; retryable only for validation, since a submission
+            may have reached ENA.
+        """
+        message = (
+            f"Webin-CLI did not finish within {self.settings.timeout:g} s "
+            "and was stopped."
+        )
+        if self.mode is Mode.SUBMIT:
+            message = (
+                f"Webin-CLI did not finish within "
+                f"{self.settings.timeout:g} s and was stopped while "
+                "submitting; whether ENA received the submission is "
+                "unknown. " + self._portal_hint()
+            )
+        return self._result(
+            Status.FAILED,
+            start,
+            errors=[message],
+            notes=notes,
+            retryable=self.mode is Mode.VALIDATE,
         )
 
     def _success(
         self,
-        accessions: dict[str, str],
+        receipt: _Receipt | None,
+        capture: _Capture,
         notes: list[str],
-        lines: list[str],
         start: float,
     ) -> TaskResult:
         """Build the result of a run that exited with code 0.
 
+        A submission only counts as SUBMITTED with positive evidence:
+        this attempt's receipt saying ``success="true"``, or accession
+        lines or the "completed successfully" message on stdout.
+
         Args:
-            accessions: Accessions read from the receipt.
+            receipt: This attempt's receipt, if any.
+            capture: Remembered output.
             notes: Notes collected so far.
-            lines: Redacted output lines.
             start: ``time.monotonic()`` when the run began.
 
         Returns:
-            A VALIDATED or SUBMITTED result.
+            VALIDATED or SUBMITTED, or FAILED (not retryable) when a
+            submit did not demonstrably succeed.
         """
         if self.mode is Mode.VALIDATE:
             return self._result(Status.VALIDATED, start, notes=notes)
-        for line in lines:
-            match = _ACCESSION_RE.search(line)
-            if match:
-                accessions.setdefault(match.group(1).lower(), match.group(2))
-            if _NOTHING_TO_SUBMIT in line:
-                notes.append(_clean(line))
-        if not accessions:
-            notes.append(
-                "Webin-CLI reported success but no accession was found "
-                "in its receipt or output; check the log."
+        if receipt is not None and receipt.success is False:
+            return self._result(
+                Status.FAILED,
+                start,
+                errors=[
+                    *receipt.errors,
+                    "ENA rejected the submission (receipt.xml has "
+                    'success="false").',
+                ],
+                notes=notes,
+            )
+        accessions = dict(receipt.accessions) if receipt else {}
+        for kind, accession in capture.accessions.items():
+            accessions.setdefault(kind, accession)
+        receipt_ok = receipt is not None and (
+            receipt.success is True
+            or (receipt.success is None and bool(receipt.accessions))
+        )
+        if receipt_ok or capture.accessions or capture.completed:
+            if not accessions:
+                notes.append(
+                    "Webin-CLI reported success but no accession was "
+                    "found in its receipt or output; check the log."
+                )
+            return self._result(
+                Status.SUBMITTED, start, accessions=accessions, notes=notes
+            )
+        if capture.nothing_to_submit:
+            message = (
+                "Nothing was sent: Webin-CLI says 'Nothing to submit. "
+                "Submission(s) may have already been sent.' It believes "
+                "this row was already submitted from this output folder "
+                f"({self.output_dir}; see its submit.json). Its "
+                "accessions are in the earlier report.md / results.tsv "
+                f"or the Webin portal ({_PORTALS[self.settings.environment]})."
+            )
+        else:
+            message = (
+                "Webin-CLI exited successfully but left no receipt and "
+                "printed no accession, so the outcome is unknown. "
+                + self._portal_hint()
             )
         return self._result(
-            Status.SUBMITTED,
-            start,
-            accessions=accessions,
-            notes=list(dict.fromkeys(notes)),
+            Status.FAILED, start, errors=[message], notes=notes
         )
