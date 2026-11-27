@@ -441,11 +441,42 @@ def test_run_tasks_ignores_errors_from_cancel():
             super().cancel()
             raise RuntimeError("cannot cancel")
 
-    tasks = [FakeTask("fast"), BadCancel("bad", _until_cancelled)]
+    bad_running = threading.Event()
+
+    def bad_run(task: FakeTask) -> TaskResult:
+        bad_running.set()
+        return _until_cancelled(task)
+
+    def fast_run(task: FakeTask) -> TaskResult:
+        assert bad_running.wait(TIMEOUT)
+        return task.result()
+
+    bad = BadCancel("bad", bad_run)
+    tasks = [FakeTask("fast", fast_run), bad]
     calls: list[str] = []
     run = run_tasks(tasks, jobs=2, on_result=_interrupt_on_first(calls))
     assert run.interrupted is True
+    assert bad.cancel_calls == 1
     assert run.results[1].status is Status.CANCELLED
+
+
+def test_cancel_leaves_uncancellable_queued_task_to_its_worker():
+    """A queued task whose future cannot be cancelled gets no result yet."""
+
+    class RunningFuture:
+        def cancel(self) -> bool:
+            return False
+
+    tasks = [FakeTask("a"), FakeTask("b")]
+    runner = engine._Runner(tasks, retries=0, backoff=0.0, sleep=time.sleep)
+    results: list[TaskResult | None] = [None, None]
+    engine._cancel(runner, [RunningFuture()], results)
+    assert results[0] is None
+    assert results[1].status is Status.CANCELLED
+    runner.work(0)
+    message = runner.messages.get_nowait()
+    assert message.result.status is Status.CANCELLED
+    assert tasks[0].runs == 0
 
 
 def test_run_tasks_interrupt_while_submitting(monkeypatch):
@@ -472,7 +503,7 @@ def test_run_tasks_interrupt_while_submitting(monkeypatch):
 @pytest.mark.skipif(
     not hasattr(signal, "raise_signal"), reason="needs signal.raise_signal"
 )
-def test_run_tasks_real_sigint(monkeypatch):
+def test_run_tasks_real_sigint():
     """A real SIGINT reaches the engine as KeyboardInterrupt and is handled."""
     previous = signal.signal(signal.SIGINT, signal.default_int_handler)
     try:
@@ -495,7 +526,7 @@ def test_worker_reports_cancelled_when_stopped():
     """A worker that starts after the stop flag never runs its task."""
     task = FakeTask("a")
     runner = engine._Runner([task], retries=0, backoff=0.0, sleep=time.sleep)
-    assert runner.interrupt() == []
+    assert runner.interrupt() == set()
     runner.work(0)
     message = runner.messages.get_nowait()
     assert isinstance(message, engine._Finished)
@@ -535,3 +566,223 @@ def test_attempts_no_retry_once_stopped():
     assert result.notes == [engine._NOT_RETRIED_NOTE]
     assert sleeps == []
     assert task.runs == 1
+
+
+class _Gate:
+    """Lets a "fast" task finish only once ``count`` slow tasks run."""
+
+    def __init__(self, count: int) -> None:
+        self.semaphore = threading.Semaphore(0)
+        self.count = count
+
+    def slow(self, task: FakeTask) -> TaskResult:
+        self.semaphore.release()
+        return _until_cancelled(task)
+
+    def fast(self, task: FakeTask) -> TaskResult:
+        for _ in range(self.count):
+            assert self.semaphore.acquire(timeout=TIMEOUT)
+        return task.result()
+
+
+def _all_reported_once(tasks: list[FakeTask], calls: list[str]) -> None:
+    assert sorted(calls) == sorted(task.alias for task in tasks)
+
+
+def test_run_tasks_cancel_raising_interrupt_still_cancels_others():
+    """A cancel() raising KeyboardInterrupt does not stop the shutdown."""
+
+    class InterruptingCancel(FakeTask):
+        def cancel(self) -> None:
+            self.cancel_calls += 1
+            self.cancelled.set()
+            raise KeyboardInterrupt
+
+    gate = _Gate(3)
+    first = InterruptingCancel("first", gate.slow)
+    others = [FakeTask(f"t{i}", gate.slow) for i in range(2)]
+    tasks = [FakeTask("fast", gate.fast), first, *others]
+    calls: list[str] = []
+    run = run_tasks(tasks, jobs=4, on_result=_interrupt_on_first(calls))
+    assert run.interrupted is True
+    assert [r.status for r in run.results][1:] == [Status.CANCELLED] * 3
+    assert all(task.cancel_calls >= 1 for task in others)
+    _all_reported_once(tasks, calls)
+
+
+def test_run_tasks_cancel_interrupted_before_acting_is_resent():
+    """If cancel() is interrupted before acting, it is sent again."""
+
+    class LateCancel(FakeTask):
+        def cancel(self) -> None:
+            self.cancel_calls += 1
+            if self.cancel_calls == 1:
+                raise KeyboardInterrupt
+            self.cancelled.set()
+
+    gate = _Gate(2)
+    late = LateCancel("late", gate.slow)
+    tasks = [FakeTask("fast", gate.fast), late, FakeTask("t", gate.slow)]
+    calls: list[str] = []
+    run = run_tasks(tasks, jobs=3, on_result=_interrupt_on_first(calls))
+    assert run.interrupted is True
+    assert run.results[1].status is Status.CANCELLED
+    assert late.cancel_calls >= 2
+    assert tasks[2].cancel_calls >= 1
+    _all_reported_once(tasks, calls)
+
+
+def _fail_first_call(monkeypatch, name: str, before: bool):
+    """Patch engine.<name> to raise KeyboardInterrupt on its first call."""
+    original = getattr(engine, name)
+    state = {"calls": 0}
+
+    def patched(*args, **kwargs):
+        state["calls"] += 1
+        if state["calls"] == 1:
+            if not before:
+                original(*args, **kwargs)
+            raise KeyboardInterrupt
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(engine, name, patched)
+    return state
+
+
+@pytest.mark.parametrize("before", [True, False])
+@pytest.mark.parametrize("step", ["_cancel", "_drain", "_cancel_running"])
+def test_run_tasks_interrupt_inside_shutdown_step(monkeypatch, step, before):
+    """An interrupt inside any shutdown step resumes the shutdown."""
+    state = _fail_first_call(monkeypatch, step, before)
+    tasks = [FakeTask("fast")] + [
+        FakeTask(f"t{i}", _until_cancelled) for i in range(4)
+    ]
+    calls: list[str] = []
+    run = run_tasks(tasks, jobs=3, on_result=_interrupt_on_first(calls))
+    assert state["calls"] >= 2
+    _check_interrupted(run, tasks)
+    assert all(r.status is Status.CANCELLED for r in run.results[1:])
+    assert all(t.cancel_calls >= 1 for t in tasks[1:] if t.runs)
+    _all_reported_once(tasks, calls)
+
+
+def test_run_tasks_interrupt_after_last_result(monkeypatch):
+    """An interrupt once every result is in still returns normally."""
+    _fail_first_call(monkeypatch, "_collect", before=False)
+    tasks = [FakeTask(f"t{i}") for i in range(3)]
+    calls: list[str] = []
+    run = run_tasks(tasks, jobs=2, on_result=lambda r: calls.append(r.alias))
+    assert run.interrupted is True
+    assert all(r.status is Status.VALIDATED for r in run.results)
+    _all_reported_once(tasks, calls)
+
+
+def test_run_tasks_interrupt_during_pool_shutdown(monkeypatch):
+    """An interrupt while shutting the pool down still returns."""
+    original = engine.ThreadPoolExecutor
+
+    class Slow(original):
+        calls = 0
+
+        def shutdown(self, *args, **kwargs):
+            Slow.calls += 1
+            if Slow.calls == 1:
+                raise KeyboardInterrupt
+            return super().shutdown(*args, **kwargs)
+
+    monkeypatch.setattr(engine, "ThreadPoolExecutor", Slow)
+    run = run_tasks([FakeTask("a"), FakeTask("b")], jobs=2)
+    assert Slow.calls == 2
+    assert run.interrupted is True
+    assert [r.status for r in run.results] == [Status.VALIDATED] * 2
+
+
+def test_run_tasks_internal_error_while_interrupted(monkeypatch):
+    """A bug in the shutdown itself propagates instead of looping."""
+
+    def broken(*args, **kwargs):
+        raise RuntimeError("internal")
+
+    monkeypatch.setattr(engine, "_drain", broken)
+    calls: list[str] = []
+    with pytest.raises(RuntimeError, match="internal"):
+        run_tasks(
+            [FakeTask("a"), FakeTask("b")],
+            jobs=1,
+            on_result=_interrupt_on_first(calls),
+        )
+
+
+@pytest.fixture
+def default_sigint():
+    previous = signal.signal(signal.SIGINT, signal.default_int_handler)
+    yield
+    signal.signal(signal.SIGINT, previous)
+
+
+def test_run_tasks_real_sigint_after_last_result(default_sigint):
+    """A real Ctrl-C after the last result gives interrupted=True."""
+    tasks = [FakeTask("a"), FakeTask("b")]
+    calls: list[str] = []
+
+    def on_result(result: TaskResult) -> None:
+        calls.append(result.alias)
+        if len(calls) == len(tasks):
+            signal.raise_signal(signal.SIGINT)
+
+    run = run_tasks(tasks, jobs=2, on_result=on_result)
+    assert run.interrupted is True
+    assert all(r.status is Status.VALIDATED for r in run.results)
+    assert signal.getsignal(signal.SIGINT) is signal.default_int_handler
+
+
+def test_run_tasks_repeated_real_sigint_resends_cancel(default_sigint):
+    """A second real Ctrl-C while draining re-sends cancel()."""
+
+    def send_twice(task: FakeTask) -> TaskResult:
+        signal.raise_signal(signal.SIGINT)
+        assert task.cancelled.wait(TIMEOUT)
+        task.cancelled.clear()
+        signal.raise_signal(signal.SIGINT)
+        assert task.cancelled.wait(TIMEOUT)
+        return task.result(Status.CANCELLED)
+
+    task = FakeTask("a", send_twice)
+    run = run_tasks([task], jobs=1)
+    assert run.interrupted is True
+    assert task.cancel_calls >= 2
+    assert run.results[0].status is Status.CANCELLED
+
+
+def test_run_tasks_leaves_custom_sigint_handler(monkeypatch):
+    """A caller's own SIGINT handler is not replaced."""
+    seen: list[int] = []
+
+    def handler(signum, frame):
+        seen.append(signum)
+
+    previous = signal.signal(signal.SIGINT, handler)
+    try:
+
+        def send(task: FakeTask) -> TaskResult:
+            signal.raise_signal(signal.SIGINT)
+            return task.result()
+
+        run = run_tasks([FakeTask("a", send)])
+        current = signal.getsignal(signal.SIGINT)
+    finally:
+        signal.signal(signal.SIGINT, previous)
+    assert seen == [signal.SIGINT]
+    assert current is handler
+    assert run.interrupted is False
+
+
+def test_run_tasks_outside_main_thread():
+    """The engine works from a non-main thread without touching signals."""
+    box: list[EngineRun] = []
+    thread = threading.Thread(
+        target=lambda: box.append(run_tasks([FakeTask("a")]))
+    )
+    thread.start()
+    thread.join(TIMEOUT)
+    assert box[0].results[0].status is Status.VALIDATED
