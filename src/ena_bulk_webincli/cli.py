@@ -183,6 +183,19 @@ Jar = Annotated[
 ]
 
 
+NewRecord = Annotated[
+    bool,
+    typer.Option(
+        "--new-record",
+        help=(
+            "Start a new record in --out even though a folder next to it "
+            "records submissions of rows with the same names."
+        ),
+        rich_help_panel=ADVANCED,
+    ),
+]
+
+
 @dataclass(frozen=True)
 class _RunOptions:
     """Options of ``validate`` and ``submit``, gathered for the run.
@@ -197,6 +210,7 @@ class _RunOptions:
         ascp: Use Aspera.
         jar: Explicit jar, or None.
         rerun: Validate again rows validated before.
+        new_record: Submit into a new record despite a sibling record.
     """
 
     sheet: Path
@@ -208,6 +222,7 @@ class _RunOptions:
     ascp: bool
     jar: Path | None
     rerun: bool = False
+    new_record: bool = False
 
 
 # ---------------------------------------------------------------------------
@@ -263,7 +278,9 @@ def check(
     """
     ui = Ui()
     try:
-        with workflow.lock_output(workflow.output_dir(sheet, out)):
+        with workflow.lock_output(workflow.output_dir(sheet, out)) as lock:
+            if lock.warning is not None:
+                ui.warning(lock.warning)
             prepared = workflow.prepare(sheet, data_dir=data_dir, out=out)
     except SetupError as exc:
         ui.error(str(exc))
@@ -346,13 +363,16 @@ def submit(
     center_name: CenterName = None,
     ascp: Ascp = False,
     jar: Jar = None,
+    new_record: NewRecord = False,
 ) -> None:
     """Submit every row to ENA with Webin-CLI.
 
-    Exactly one of --test or --production is required. A row already
-    submitted to that service is never sent again, even if it changed;
-    to deposit changed data give the row a new experiment_name (or use
-    a new --out to start a completely fresh record).
+    Exactly one of --test or --production is required. A row recorded
+    in --out as submitted to that service is never sent again, even if
+    it changed; to deposit changed data give the row a new
+    experiment_name. The record lives in --out (results.tsv): with a
+    new record, nothing here stops a second submission of data already
+    in ENA, so keep using the same --out.
     """
     if test == production:
         raise typer.BadParameter(
@@ -373,6 +393,7 @@ def submit(
             center_name,
             ascp,
             jar,
+            new_record=new_record,
         ),
     )
 
@@ -428,7 +449,10 @@ def synth(
     ] = 8,
     size_mb: Annotated[
         float,
-        typer.Option("--size-mb", help="Compressed size of each file, in MB."),
+        typer.Option(
+            "--size-mb",
+            help="Compressed size of each file in MB (1,000,000 bytes).",
+        ),
     ] = 90.0,
     paired: Annotated[
         bool,
@@ -575,7 +599,10 @@ def _check_credentials(ui: Ui, credentials: Credentials) -> None:
 
 
 def _backend(
-    ui: Ui, options: _RunOptions, environment: Environment
+    ui: Ui,
+    options: _RunOptions,
+    environment: Environment,
+    pass_fds: tuple[int, ...] = (),
 ) -> tuple[WebinCliSettings, str | None]:
     """Check Java, the jar and the credentials.
 
@@ -583,6 +610,8 @@ def _backend(
         ui: Where to report problems and prompt.
         options: The run options.
         environment: The service to use.
+        pass_fds: File descriptors Webin-CLI must inherit (the output
+            directory's lock).
 
     Returns:
         Webin-CLI settings and the jar's version (if it reported one).
@@ -605,6 +634,7 @@ def _backend(
         java_mem=options.java_mem,
         center_name=options.center_name,
         ascp=options.ascp,
+        pass_fds=pass_fds,
     )
     return settings, jar_version(jar, JAVA)
 
@@ -614,8 +644,8 @@ class SignalLog:
     """Which termination signal interrupted the run, if any.
 
     Attributes:
-        received: The first SIGINT, SIGTERM or SIGHUP caught, else
-            None.
+        received: The first SIGTERM or SIGHUP caught, else None (also
+            for Ctrl-C, which is left to its usual handling).
     """
 
     received: int | None = None
@@ -632,18 +662,18 @@ class SignalLog:
 
 @contextlib.contextmanager
 def interrupt_on_termination() -> Iterator[SignalLog]:
-    """Turn Ctrl-C, SIGTERM and SIGHUP into one clean interruption.
+    """Handle SIGTERM and SIGHUP exactly as Ctrl-C while the block runs.
 
     Batch systems stop jobs with SIGTERM and a lost terminal sends
     SIGHUP. Webin-CLI runs in its own process group, so without this
-    it would keep running unrecorded after the tool died. The first of
-    these signals raises ``KeyboardInterrupt`` in the main thread, so
-    the engine cancels every running Webin-CLI and the reports are
-    written. Later signals are only noted: an impatient second Ctrl-C
-    must not break off the clean-up half way (the backend kills a
-    Webin-CLI that ignores the request after a grace period). The
-    previous handlers are restored afterwards. Outside the main thread
-    nothing is changed.
+    it would keep running unrecorded after the tool died. These signals
+    are passed to whatever handles SIGINT at that moment: while rows
+    run, the engine's own handler (which cancels every running
+    Webin-CLI and lets the reports be written, however often it is
+    called); otherwise Python's default, which raises
+    ``KeyboardInterrupt``. SIGINT itself is left alone. The previous
+    handlers are restored afterwards. Outside the main thread nothing is
+    changed.
 
     Yields:
         A record of the signal received.
@@ -654,21 +684,26 @@ def interrupt_on_termination() -> Iterator[SignalLog]:
         return
 
     def handler(signum: int, frame: FrameType | None) -> None:
-        """Record the signal and interrupt the main thread.
+        """Record the signal and treat it as Ctrl-C.
 
         Args:
             signum: The signal number.
-            frame: The interrupted frame (unused).
+            frame: The interrupted frame.
 
         Raises:
-            KeyboardInterrupt: Always.
+            KeyboardInterrupt: If no SIGINT handler can be called.
         """
         if log.received is None:
             log.received = signum
+        current = signal.getsignal(signal.SIGINT)
+        if not callable(current):
             raise KeyboardInterrupt
+        current(signal.SIGINT, frame)
 
     previous = {
-        signum: signal.signal(signum, handler) for signum in _SIGNAL_EXITS
+        signum: signal.signal(signum, handler)
+        for signum in _SIGNAL_EXITS
+        if signum != signal.SIGINT
     }
     try:
         yield log
@@ -697,8 +732,12 @@ def _run(mode: Mode, environment: Environment, options: _RunOptions) -> None:
     with interrupt_on_termination() as signals:
         try:
             root = workflow.output_dir(options.sheet, options.out)
-            with workflow.lock_output(root):
-                code = _run_steps(ui, mode, environment, options, signals)
+            with workflow.lock_output(root) as lock:
+                if lock.warning is not None:
+                    ui.warning(lock.warning)
+                code = _run_steps(
+                    ui, mode, environment, options, signals, lock
+                )
         except SetupError as exc:
             ui.error(str(exc))
             code = EXIT_USAGE
@@ -714,6 +753,7 @@ def _run_steps(
     environment: Environment,
     options: _RunOptions,
     signals: SignalLog,
+    lock: workflow.OutputLock,
 ) -> int:
     """Do the work of :func:`_run`, holding the output lock.
 
@@ -723,6 +763,7 @@ def _run_steps(
         environment: The service.
         options: The command's options.
         signals: Record of termination signals.
+        lock: The output directory's lock.
 
     Returns:
         The exit code.
@@ -733,14 +774,23 @@ def _run_steps(
     prepared = workflow.prepare(
         options.sheet, data_dir=options.data_dir, out=options.out
     )
-    plan = workflow.plan_run(prepared, mode, environment, rerun=options.rerun)
+    plan = workflow.plan_run(
+        prepared,
+        mode,
+        environment,
+        rerun=options.rerun,
+        new_record=options.new_record,
+    )
     settings: WebinCliSettings | None = None
     version: str | None = None
     if plan.to_run:
         try:
-            settings, version = _backend(ui, options, environment)
+            settings, version = _backend(
+                ui, options, environment, lock.pass_fds
+            )
         except typer.Exit as exc:
             return exc.exit_code
+        workflow.check_account(plan, settings.credentials.username)
     ui.header(
         RunSetup(
             plan=plan,
@@ -761,13 +811,33 @@ def _run_steps(
             on_start=display.started,
             on_result=display.finished,
             on_warning=ui.warning,
+            on_abort=lambda aborted: _write_errors(ui, aborted),
         )
     stopped_by = signals.exit()[1] if outcome.info.interrupted else None
     ui.summary(outcome, stopped_by=stopped_by)
     code = EXIT_OK if outcome.summary.ok else EXIT_FAILED
+    if _write_errors(ui, outcome):
+        code = EXIT_FAILED
+    if outcome.info.interrupted:
+        code = signals.exit()[0]
+    return code
+
+
+def _write_errors(ui: Ui, outcome: workflow.RunOutcome) -> bool:
+    """Report files that could not be written.
+
+    If the ledger is missing, every accession of this run is printed so
+    that it is not lost.
+
+    Args:
+        ui: The console.
+        outcome: What the run did.
+
+    Returns:
+        Whether anything could not be written.
+    """
     if outcome.report_error is not None:
         ui.error(f"Could not write {outcome.report}: {outcome.report_error}")
-        code = EXIT_FAILED
     if outcome.ledger_error is not None:
         ui.error(
             f"Could not write {outcome.ledger}: {outcome.ledger_error}. "
@@ -775,7 +845,4 @@ def _run_steps(
             "them."
         )
         ui.accessions(outcome)
-        code = EXIT_FAILED
-    if outcome.info.interrupted:
-        code = signals.exit()[0]
-    return code
+    return outcome.report_error is not None or outcome.ledger_error is not None

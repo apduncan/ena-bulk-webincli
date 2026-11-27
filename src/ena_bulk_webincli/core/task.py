@@ -60,6 +60,8 @@ class TaskResult:
         environment: Submission service the outcome belongs to. A
             success on the test service says nothing about production,
             so resuming must compare this.
+        account: Submission account the outcome belongs to, e.g.
+            ``Webin-12345``. Never a password.
         original_status: For a ``SKIPPED`` result, the successful
             status carried forward from the earlier run; otherwise
             None.
@@ -86,6 +88,7 @@ class TaskResult:
     row: int | None = None
     environment: Environment | None = None
     original_status: Status | None = None
+    account: str | None = None
     fingerprint: str | None = None
     warnings: list[str] = field(default_factory=list)
 

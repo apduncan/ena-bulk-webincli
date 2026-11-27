@@ -312,7 +312,7 @@ def synth_result(tmp_path):
         name="synth_1",
         files=(tmp_path / "synth_1_1.fastq.gz", tmp_path / "synth_1_2.fq.gz"),
         reads=12345,
-        bytes=(2048, 4096),
+        bytes=(90_000_000, 12_345),
     )
     return SynthResult(sheet=tmp_path / "reads.tsv", samples=(sample,))
 
@@ -323,7 +323,9 @@ def test_synth_report(ui, tmp_path):
     out = text_of(ui.out)
     assert "synth_1_1.fastq.gz" in out
     assert "12,345" in out
-    assert "2.0 KiB" in out
+    assert "90.0 MB" in out
+    assert "12.3 kB" in out
+    assert "MiB" not in out
     assert str(tmp_path / "reads.tsv") in out
     assert "placeholder" in text_of(ui.err)
     quiet = Ui(out=make_console(), err=make_console())
@@ -461,3 +463,78 @@ def test_outside_text_never_reaches_terminal_raw(tmp_path):
         assert "\x1b[2J" not in text
         assert "\x07" not in text
     assert "[bold red]11" in text_of(err)
+
+
+def narrow_ui():
+    return Ui(
+        out=Console(file=io.StringIO(), width=80, highlight=False),
+        err=Console(file=io.StringIO(), width=80, highlight=False),
+    )
+
+
+def test_tables_fold_instead_of_truncating(tmp_path):
+    """At 80 columns no file name, path or message is cut off."""
+    names = ["soil_16S_sample_1_with_a_very_long_name_indeed"]
+    data = tmp_path / ("a_rather_long_data_folder_name_" * 2)
+    sheet = make_sheet(data, names, missing=tuple(names))
+    ui = narrow_ui()
+    ui.check_report(prepare(sheet, out=tmp_path / "out"))
+    out = text_of(ui.out)
+    assert "\u2026" not in out
+    joined = "".join(line.strip("│┃ ") for line in out.splitlines())
+    joined = joined.replace("│", "").replace(" ", "")
+    assert f"{names[0]}_1.fastq.gz".replace(" ", "") in joined
+    assert "notfound" in joined
+    ui.synth_report(synth_result(tmp_path), placeholders=False)
+    assert "\u2026" not in text_of(ui.out)
+
+
+def test_header_says_whether_a_record_exists(tmp_path):
+    """The header says if this run starts or continues a record."""
+    ui = narrow_ui()
+    setup = setup_for(tmp_path / "1", Mode.SUBMIT, Environment.TEST)
+    ui.header(setup)
+    assert "Starting a new record in" in text_of(ui.err)
+    plan = dataclasses.replace(
+        setup.plan,
+        record_exists=True,
+        records={
+            ("reads", "x", Environment.TEST): result(
+                "x", Status.SUBMITTED, environment=Environment.TEST
+            ),
+            ("reads", "y", Environment.PRODUCTION): result(
+                "y", Status.SUBMITTED, environment=Environment.PRODUCTION
+            ),
+        },
+    )
+    ui = Ui(out=make_console(), err=make_console())
+    ui.header(dataclasses.replace(setup, plan=plan))
+    assert "Continuing the record in" in text_of(ui.err)
+    assert "1 rows already submitted to ENA TEST" in text_of(ui.err)
+
+
+def test_hint_leads_with_unknown_outcomes(ui):
+    """Rows of unknown outcome come before any 'run again' advice."""
+    unknown = result(
+        "a",
+        Status.FAILED,
+        row=2,
+        errors=["outcome unknown"],
+        warnings=["The submission may have reached ENA."],
+    )
+    failed = result("b", Status.FAILED, row=3, errors=["bad"])
+    ui.summary(outcome([unknown, failed], command="submit"), None)
+    out = text_of(ui.out)
+    assert "Needs your attention (1)" in out
+    first = out.index("First check the rows under 'Needs your attention'")
+    assert first < out.index("Then fix the other rows")
+    cancelled = result("c", Status.CANCELLED, row=4, warnings=["unknown"])
+    other = Ui(out=make_console(), err=make_console())
+    other.summary(
+        outcome([cancelled], command="submit", interrupted=True), "Ctrl-C"
+    )
+    text = text_of(other.out)
+    assert text.index("Webin portal") < text.index("Then run the same")
+    alone = Ui(out=make_console(), err=make_console())
+    alone.summary(outcome([unknown], command="submit"), None)
+    assert "Then" not in text_of(alone.out).split("Results:")[1]

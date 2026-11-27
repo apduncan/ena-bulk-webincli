@@ -68,6 +68,10 @@ Outcomes
 ``finish_on_term``     like ``hang``, but on SIGTERM it completes like
                        ``ok`` (receipt, accession lines) and exits 0:
                        a submission that finished as the cancel came.
+``receipt_then_hang``  completes like ``ok`` (receipt with success="true",
+                       accession lines, submit.json updated) and then
+                       hangs until killed: ENA accepted the submission
+                       but Webin-CLI was stopped before exiting.
 ``leak_password``      prints the password (plain, URL-quoted, inside
                        a base64 ``user:password`` header and, with
                        ``leak_encoding``, as raw bytes in that
@@ -84,7 +88,8 @@ writes its pid to ``<outputDir>/linger.pid`` and, with
 ``linger_ignore_term``, ignores SIGTERM), ``files`` (``{path relative to
 the run dir: content}`` written first, e.g. ``validate/x.report``),
 ``report_errors`` (messages appended to ``webin-cli.report`` as ERROR
-lines).
+lines), ``report_fds`` (list of fd numbers; the invocation record gets
+``open_fds``: ``{"<fd>": is_open}``).
 
 The fake writes ``<outputDir>/.fake-started`` (its pid) atomically once
 its SIGTERM handling is installed; ``FakeWebin.wait_started`` waits for
@@ -146,6 +151,15 @@ def write_atomic(path: Path, text: str) -> None:
     tmp = path.with_name(path.name + ".tmp")
     tmp.write_text(text)
     tmp.replace(path)
+
+
+def fd_is_open(fd: int) -> bool:
+    """Whether a file descriptor number is open in this process."""
+    try:
+        os.fstat(fd)
+    except OSError:
+        return False
+    return True
 
 
 def safe_name(name: str) -> str:
@@ -473,6 +487,10 @@ def main() -> None:
     # Lets tests wait until signal handling is in place.
     write_atomic(output_dir / ".fake-started", str(os.getpid()))
 
+    if scenario.get("report_fds"):
+        _record["open_fds"] = {
+            str(fd): fd_is_open(int(fd)) for fd in scenario["report_fds"]
+        }
     if scenario.get("linger_child"):
         spawn_sleeper(
             float(scenario["linger_child"]),
@@ -534,6 +552,11 @@ def main() -> None:
             "been sent."
         )
         code = 0
+    elif outcome == "receipt_then_hang":
+        act_ok(opts, scenario, run_dir, output_dir)
+        out("INFO : Receipt written; now pretending to hang")
+        while True:
+            time.sleep(0.05)
     elif outcome in ("hang", "finish_on_term"):
         if scenario.get("spawn_child"):
             spawn_sleeper(600, output_dir / "child.pid")

@@ -1,4 +1,5 @@
 import dataclasses
+import errno
 import gzip
 import os
 import signal
@@ -18,9 +19,12 @@ from ena_bulk_webincli.reads.workflow import (
     OutputLayout,
     SetupError,
     archive_previous,
+    check_account,
     check_credentials,
     default_out_dir,
+    describe_change,
     execute,
+    fingerprint_parts,
     format_bytes,
     lock_output,
     output_dir,
@@ -158,7 +162,7 @@ def test_prepare_writes_manifests_for_good_rows(tmp_path):
     assert rows["a"].ok
     assert rows["a"].manifest == prepared.layout.manifests / "a.txt"
     assert "NAME\ta\n" in rows["a"].manifest.read_text()
-    assert len(rows["a"].fingerprint) == 64
+    assert fingerprint_parts(rows["a"].fingerprint) is not None
     assert rows["b c"].manifest.name == "b_c.txt"
     assert rows["a"].files == ("a_1.fastq.gz", "a_2.fastq.gz")
     assert not rows["gone"].ok
@@ -297,26 +301,72 @@ def test_prepare_accepts_sheet_in_out_root(tmp_path):
     assert prepare(sheet, out=out).ok
 
 
-def test_row_fingerprint_tracks_manifest_and_files(tmp_path):
-    """Any change to the manifest or a data file changes the print."""
+def test_row_fingerprint_ignores_location_and_times(tmp_path):
+    """Moving, copying or touching the project keeps the fingerprint."""
+    sheet = make_sheet(tmp_path / "p", ["a"])
+    first = prepare(sheet, out=tmp_path / "o1").rows[0].fingerprint
+    data = tmp_path / "p" / "a_1.fastq.gz"
+    info = data.stat()
+    os.utime(data, ns=(info.st_atime_ns, info.st_mtime_ns + 10**9))
+    assert prepare(sheet, out=tmp_path / "o1").rows[0].fingerprint == first
+    moved = (tmp_path / "p").rename(tmp_path / "elsewhere")
+    again = prepare(moved / "reads.tsv", out=tmp_path / "o2").rows[0]
+    assert again.fingerprint == first
+
+
+def test_row_fingerprint_parts_say_what_changed(tmp_path):
+    """The manifest and the data have separate parts."""
     sheet = make_sheet(tmp_path, ["a"])
     out = tmp_path / "out"
-    first = prepare(sheet, out=out).rows[0]
-    assert prepare(sheet, out=out).rows[0].fingerprint == first.fingerprint
-    data = tmp_path / "a_1.fastq.gz"
-    stat = data.stat()
-    os.utime(data, ns=(stat.st_atime_ns, stat.st_mtime_ns + 1000))
-    touched = prepare(sheet, out=out).rows[0].fingerprint
-    assert touched != first.fingerprint
-    fastq_gz(data, "@x\nACGTACGT\n+\nIIIIIIII\n")
-    resized = prepare(sheet, out=out).rows[0].fingerprint
-    assert resized not in (first.fingerprint, touched)
+    first = prepare(sheet, out=out).rows[0].fingerprint
+    fastq_gz(tmp_path / "a_1.fastq.gz", "@x\nACGTACGT\n+\nIIIIIIII\n")
+    data_changed = prepare(sheet, out=out).rows[0].fingerprint
+    assert describe_change(first, data_changed) == "a data file differs"
     make_sheet(tmp_path, ["a"], instrument="Illumina NovaSeq 6000")
-    edited = prepare(sheet, out=out).rows[0].fingerprint
-    assert edited != resized
+    both = prepare(sheet, out=out).rows[0].fingerprint
+    assert describe_change(data_changed, both) == "the sheet row differs"
+    assert describe_change(first, both) == (
+        "the sheet row differs and a data file differs"
+    )
+    assert describe_change(first, first) is None
+    old_format = "f" * 64
+    assert fingerprint_parts(old_format) is None
+    assert describe_change(old_format, first) is None
+    assert describe_change(None, first) is None
+    assert describe_change(first, None) is None
+
+
+def test_row_fingerprint_reads_only_the_ends_of_big_files(
+    tmp_path, monkeypatch
+):
+    """Only the first and last MiB of a large file are read."""
+    monkeypatch.setattr(workflow, "_SAMPLE_BYTES", 16)
+    sheet = make_sheet(tmp_path, ["a"])
+    big = tmp_path / "a_1.fastq.gz"
+    body = bytearray(b"\x1f\x8b" + bytes(range(256)) * 4)
+    big.write_bytes(bytes(body))
+    out = tmp_path / "out"
+    first = prepare(sheet, out=out).rows[0].fingerprint
+    body[500] ^= 0xFF
+    big.write_bytes(bytes(body))
+    assert prepare(sheet, out=out).rows[0].fingerprint == first
+    body[-1] ^= 0xFF
+    big.write_bytes(bytes(body))
+    last = prepare(sheet, out=out).rows[0].fingerprint
+    assert describe_change(first, last) == "a data file differs"
+    body[3] ^= 0xFF
+    big.write_bytes(bytes(body))
+    assert prepare(sheet, out=out).rows[0].fingerprint != last
+    big.write_bytes(bytes(body) + b"x")
+    assert prepare(sheet, out=out).rows[0].fingerprint != last
+    small = bytes(body[:20])
+    big.write_bytes(small)
+    small_print = prepare(sheet, out=out).rows[0].fingerprint
+    big.write_bytes(small[:-1] + b"y")
+    assert prepare(sheet, out=out).rows[0].fingerprint != small_print
     read = prepare(sheet, out=out).rows[0].read
-    data.unlink()
-    assert row_fingerprint(read, tmp_path) != edited
+    big.unlink()
+    assert row_fingerprint(read, tmp_path) != small_print
 
 
 # ---------------------------------------------------------------------------
@@ -347,7 +397,12 @@ def test_plan_submitted_rows_are_never_sent_again(tmp_path):
     write_records(
         out,
         record("same", Status.SUBMITTED, fingerprint=rows["same"].fingerprint),
-        record("changed", Status.SUBMITTED, fingerprint="old", row=9),
+        record(
+            "changed",
+            Status.SUBMITTED,
+            fingerprint="0" * 32 + ":" + rows["changed"].fingerprint[33:],
+            row=9,
+        ),
         record("other", Status.SUBMITTED, PROD),
         record("val", Status.VALIDATED, fingerprint=rows["val"].fingerprint),
     )
@@ -363,6 +418,7 @@ def test_plan_submitted_rows_are_never_sent_again(tmp_path):
         assert "changed since it was submitted to ENA TEST as run ERR1" in (
             warning
         )
+        assert "(the sheet row differs)" in warning
         assert "NOT sent again" in warning
         assert "new experiment_name" in warning
         assert [r.name for r in plan.to_run][0] == "other"
@@ -1009,3 +1065,253 @@ def test_physical_memory(monkeypatch):
 def test_format_bytes(size, text):
     """Sizes are shown in binary units."""
     assert format_bytes(size) == text
+
+
+# ---------------------------------------------------------------------------
+# Protecting the record at its edges
+# ---------------------------------------------------------------------------
+
+
+def test_plan_refuses_submission_without_service(tmp_path):
+    """A submitted line with no service stops the run, named."""
+    sheet = make_sheet(tmp_path, ["a"])
+    out = tmp_path / "out"
+    write_records(
+        out,
+        record("b", Status.VALIDATED, None),
+        record("a", Status.SUBMITTED, None, accessions={"run": "ERR3"}),
+    )
+    for mode in Mode:
+        with pytest.raises(SetupError) as info:
+            planned(sheet, out, mode)
+        message = str(info.value)
+        assert "'a' as run ERR3" in message
+        assert "'b'" not in message
+        assert "`test` or `production`" in message
+
+
+def test_plan_validated_line_without_service_is_harmless(tmp_path):
+    """Only submissions without a service are refused."""
+    sheet = make_sheet(tmp_path, ["a"])
+    out = tmp_path / "out"
+    write_records(out, record("a", Status.VALIDATED, None))
+    assert len(planned(sheet, out).to_run) == 1
+
+
+def test_plan_refuses_conflicting_submissions(tmp_path):
+    """Two different submissions of one row stop the run."""
+    sheet = make_sheet(tmp_path, ["a"])
+    out = tmp_path / "out"
+    write_records(
+        out,
+        record("a", Status.SUBMITTED, accessions={"run": "ERR1"}),
+        record("a", Status.SUBMITTED, accessions={"run": "ERR2"}),
+    )
+    with pytest.raises(SetupError, match="submitted twice"):
+        planned(sheet, out)
+
+
+def test_check_account(tmp_path):
+    """Lines of another account for this service are refused."""
+    sheet = make_sheet(tmp_path, ["a"])
+    out = tmp_path / "out"
+    write_records(
+        out,
+        record("a", Status.SUBMITTED, account="Webin-1"),
+        record("b", Status.SUBMITTED, PROD, account="Webin-2"),
+        record("c", Status.FAILED),
+    )
+    plan = planned(sheet, out)
+    check_account(plan, "Webin-1")
+    with pytest.raises(SetupError, match="belongs to Webin account Webin-1"):
+        check_account(plan, "Webin-2")
+    check_account(planned(sheet, out, environment=PROD), "Webin-2")
+
+
+def test_execute_stamps_and_checks_account(
+    fake_webin, webin_settings, tmp_path
+):
+    """Results record the account; another account is refused."""
+    sheet = make_sheet(tmp_path, ["a", "gone"], missing=("gone",))
+    out = tmp_path / "out"
+    run_once(sheet, out, webin_settings)
+    ledger = ledger_of(out)
+    assert ledger[("reads", "a", TEST)].account == fake_webin.username
+    assert ledger[("reads", "gone", TEST)].account == fake_webin.username
+    other = dataclasses.replace(
+        webin_settings, credentials=Credentials("Webin-99", "pw")
+    )
+    before = (out / "results.tsv").read_bytes()
+    with pytest.raises(SetupError, match="Webin-99"):
+        run_once(sheet, out, other)
+    assert (out / "results.tsv").read_bytes() == before
+
+
+def test_plan_record_state(tmp_path):
+    """The plan says whether a record exists and how much it holds."""
+    sheet = make_sheet(tmp_path, ["a"])
+    out = tmp_path / "out"
+    fresh = planned(sheet, out)
+    assert not fresh.record_exists
+    assert fresh.submitted_before == 0
+    write_records(
+        out,
+        record("x", Status.SUBMITTED),
+        record("y", Status.SUBMITTED),
+        record("z", Status.SUBMITTED, PROD),
+        record("w", Status.VALIDATED),
+    )
+    plan = planned(sheet, out)
+    assert plan.record_exists
+    assert plan.submitted_before == 2
+
+
+def test_plan_refuses_new_record_beside_an_old_one(tmp_path):
+    """A submit into a new record is stopped by a sibling's submissions."""
+    sheet = make_sheet(tmp_path, ["a", "b"])
+    runs_dir = tmp_path / "webin-runs"
+    old = runs_dir / "old-name"
+    write_records(
+        old,
+        record("b", Status.SUBMITTED),
+        record("zz", Status.SUBMITTED),
+    )
+    write_records(runs_dir / "unrelated", record("q", Status.SUBMITTED))
+    (runs_dir / "broken").mkdir()
+    (runs_dir / "broken" / "results.tsv").write_text("junk\n")
+    (runs_dir / "file.txt").write_text("not a folder")
+    out = runs_dir / "reads"
+    with pytest.raises(SetupError) as info:
+        planned(sheet, out)
+    message = str(info.value)
+    assert str(old.resolve()) in message
+    assert "'b'" in message
+    assert f"--out {old.resolve()}" in message
+    assert "--new-record" in message
+    assert planned(sheet, out, new_record=True).to_run
+    assert planned(sheet, out, Mode.VALIDATE).to_run
+    assert planned(sheet, out, environment=PROD).to_run
+    write_records(out)
+    assert planned(sheet, out).record_exists
+
+
+def test_plan_sibling_message_lists_at_most_five_names(tmp_path):
+    """Long lists of names are shortened."""
+    names = [f"s{i}" for i in range(8)]
+    sheet = make_sheet(tmp_path, names)
+    write_records(
+        tmp_path / "runs" / "old",
+        *(record(n, Status.SUBMITTED) for n in names),
+    )
+    with pytest.raises(SetupError, match="and 3 more"):
+        planned(sheet, tmp_path / "runs" / "new")
+
+
+def test_plan_sibling_check_tolerates_unlistable_parent(tmp_path, monkeypatch):
+    """If the parent folder cannot be listed, the check is skipped."""
+    sheet = make_sheet(tmp_path, ["a"])
+    prepared = prepare(sheet, out=tmp_path / "out")
+    real = Path.iterdir
+
+    def broken(self):
+        if self == prepared.layout.root.parent:
+            raise PermissionError("no")
+        return real(self)
+
+    monkeypatch.setattr(Path, "iterdir", broken)
+    assert plan_run(prepared, Mode.SUBMIT, TEST).to_run
+
+
+def test_execute_does_not_record_sheet_positions(
+    fake_webin, webin_settings, tmp_path
+):
+    """Unreadable rows are reported but never kept in results.tsv."""
+    sheet = make_sheet(tmp_path, ["a"], rows=[{"experiment_name": "x"}])
+    out = tmp_path / "out"
+    write_records(
+        out,
+        record("row 7", Status.PREFLIGHT_FAILED),
+        record("kept", Status.FAILED),
+    )
+    outcome = run_once(sheet, out, webin_settings)
+    assert statuses(outcome.results) == {
+        "a": Status.SUBMITTED,
+        "row 3": Status.PREFLIGHT_FAILED,
+    }
+    assert "row 3" in outcome.report.read_text()
+    assert set(ledger_of(out)) == {
+        ("reads", "a", TEST),
+        ("reads", "kept", TEST),
+    }
+
+
+def test_execute_on_abort_gets_the_written_outcome(
+    fake_webin, webin_settings, tmp_path, monkeypatch
+):
+    """On an exception the caller learns what could not be written."""
+    sheet = make_sheet(tmp_path, ["a", "b"])
+    real = workflow.write_ledger
+    calls = []
+
+    def flaky(path, results):
+        calls.append(1)
+        if len(calls) == 1:
+            real(path, results)
+        else:
+            raise OSError("disk full")
+
+    monkeypatch.setattr(workflow, "write_ledger", flaky)
+    aborted = []
+
+    def boom(result):
+        raise RuntimeError("display broke")
+
+    with pytest.raises(RuntimeError, match="display broke"):
+        run_once(
+            sheet,
+            tmp_path / "out",
+            webin_settings,
+            jobs=1,
+            on_result=boom,
+            on_abort=aborted.append,
+        )
+    [outcome] = aborted
+    assert outcome.ledger_error == "disk full"
+    assert outcome.info.interrupted
+    assert any(r.status is Status.SUBMITTED for r in outcome.results)
+
+
+def test_lock_output_yields_the_descriptor(tmp_path):
+    """The held lock's descriptor can be handed to Webin-CLI."""
+    with lock_output(tmp_path / "out") as lock:
+        assert lock.fd is not None
+        assert lock.pass_fds == (lock.fd,)
+        assert lock.warning is None
+        os.fstat(lock.fd)
+
+
+@pytest.mark.parametrize(
+    "code", [errno.ENOLCK, errno.ENOSYS, errno.EOPNOTSUPP]
+)
+def test_lock_output_without_locking_support(tmp_path, monkeypatch, code):
+    """File systems without locks give a warning, not a traceback."""
+
+    def unsupported(fd, operation):
+        raise OSError(code, os.strerror(code))
+
+    monkeypatch.setattr(workflow.fcntl, "flock", unsupported)
+    with lock_output(tmp_path / "out") as lock:
+        assert lock.fd is None
+        assert lock.pass_fds == ()
+        assert "does not support locking" in lock.warning
+        assert "only one run at a time" in lock.warning
+
+
+def test_lock_output_held_message_mentions_leftover_webin_cli(tmp_path):
+    """A held lock may be leftover Webin-CLI processes; say so."""
+    with (
+        lock_output(tmp_path / "out"),
+        pytest.raises(SetupError, match="left over from an interrupted run"),
+        lock_output(tmp_path / "out"),
+    ):
+        pass  # pragma: no cover

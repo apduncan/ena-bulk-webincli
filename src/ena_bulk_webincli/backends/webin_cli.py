@@ -26,6 +26,7 @@ import base64
 import contextlib
 import hashlib
 import http.client
+import json
 import locale
 import os
 import re
@@ -86,6 +87,9 @@ _TAIL_KEEP = 200
 _TAIL_LINES = 5
 _REDACTED = "********"
 _PREVIOUS_DIR = "previous-attempts"
+_SEQ_RE = re.compile(r"(\d+)-")
+_SIDECAR = "receipt.bulk-webincli.json"
+_TEST_RECEIPT = "test submission"
 
 # Make the JVM write its console output as UTF-8, so that redaction of
 # the password's UTF-8 bytes works and non-ASCII text survives. -D
@@ -557,6 +561,11 @@ class WebinCliSettings:
         timeout: Seconds after which a run is stopped; None means no
             limit. A timed-out validation is worth retrying, a timed
             out submission is not (it may have reached ENA).
+        pass_fds: File descriptors the Webin-CLI processes inherit
+            (``subprocess.Popen(pass_fds=...)``), e.g. the caller's
+            output-folder lock, so the lock stays held while an
+            orphaned JVM is still running. All other descriptors are
+            closed in the child as usual.
     """
 
     jar: Path
@@ -567,6 +576,7 @@ class WebinCliSettings:
     center_name: str | None = None
     ascp: bool = False
     timeout: float | None = None
+    pass_fds: tuple[int, ...] = ()
 
 
 def build_argv(
@@ -1195,6 +1205,7 @@ class WebinCliTask:
         accessions: dict[str, str] | None = None,
         errors: list[str] | None = None,
         notes: list[str] | None = None,
+        warnings: list[str] | None = None,
         retryable: bool = False,
         attempts: int = 1,
         log: bool = True,
@@ -1207,6 +1218,7 @@ class WebinCliTask:
             accessions: Assigned accessions.
             errors: Error messages.
             notes: Informational messages.
+            warnings: Messages the user must not miss.
             retryable: Whether a retry may help.
             attempts: Number of Webin-CLI launches (0 or 1).
             log: Whether the log file exists.
@@ -1227,7 +1239,31 @@ class WebinCliTask:
             retryable=retryable,
             row=self.row,
             environment=self.settings.environment,
+            account=self.settings.credentials.username,
+            warnings=[self._redact(m) for m in warnings or []],
         )
+
+    def _unknown_warning(self) -> str:
+        """Return the short warning for a submission in an unknown state.
+
+        Returns:
+            A sentence telling the user to check the Webin portal.
+        """
+        return (
+            f"Submission state unknown for {self._label()}: check the "
+            f"Webin portal ({_PORTALS[self.settings.environment]}) for "
+            "this row before running submit again."
+        )
+
+    def _label(self) -> str:
+        """Name this row for messages.
+
+        Returns:
+            ``row N (alias)`` if the row is known, else the alias.
+        """
+        if self.row is None:
+            return repr(self.alias)
+        return f"row {self.row} ({self.alias!r})"
 
     # -- files -------------------------------------------------------------
 
@@ -1263,18 +1299,119 @@ class WebinCliTask:
         old = [
             *context_dir.glob("*/validate/**/*.report"),
             *context_dir.glob("*/submit/receipt.xml"),
+            *context_dir.glob(f"*/submit/{_SIDECAR}"),
         ]
         old = sorted(p for p in old if p.is_file())
         if not old:
             return
         parent = self.output_dir / _PREVIOUS_DIR
         parent.mkdir(exist_ok=True)
+        # A sequence number, not the clock, orders the folders, so the
+        # newest is found reliably even within one second.
+        seq = max((n for n, _ in self._previous_attempts()), default=0) + 1
         stamp = datetime.now().strftime("%Y%m%dT%H%M%S")
-        target_dir = Path(tempfile.mkdtemp(prefix=f"{stamp}-", dir=parent))
+        while True:
+            target_dir = parent / f"{seq:06d}-{stamp}"
+            try:
+                target_dir.mkdir()
+                break
+            except FileExistsError:  # pragma: no cover - defensive
+                seq += 1
         for path in old:
             target = target_dir / path.relative_to(self.output_dir)
             target.parent.mkdir(parents=True, exist_ok=True)
             path.replace(target)
+
+    def _previous_attempts(self) -> list[tuple[int, Path]]:
+        """List the folders earlier attempts' files were moved to.
+
+        Returns:
+            ``(sequence number, folder)`` pairs, newest first.
+        """
+        parent = self.output_dir / _PREVIOUS_DIR
+        if not parent.is_dir():
+            return []
+        found = []
+        for path in parent.iterdir():
+            match = _SEQ_RE.match(path.name)
+            if match and path.is_dir():
+                found.append((int(match.group(1)), path))
+        return sorted(found, reverse=True)
+
+    def _write_sidecar(self, submit_dir: Path) -> None:
+        """Record which service and account a receipt came from.
+
+        Written next to this attempt's ``receipt.xml`` and moved aside
+        with it, so a receipt can later be matched to its service.
+
+        Args:
+            submit_dir: Webin-CLI's ``submit`` directory.
+        """
+        data = {
+            "environment": self.settings.environment.value,
+            "account": self.settings.credentials.username,
+            "alias": self.alias,
+            "written": datetime.now().astimezone().isoformat(),
+        }
+        with contextlib.suppress(OSError):
+            (submit_dir / _SIDECAR).write_text(json.dumps(data) + "\n")
+
+    def _same_service(self, submit_dir: Path, receipt: _Receipt) -> bool:
+        """Whether a set-aside receipt can belong to this service/account.
+
+        Args:
+            submit_dir: Folder holding the receipt (and its sidecar).
+            receipt: The parsed receipt.
+
+        Returns:
+            False if the sidecar names another service or account, or
+            if a production run meets a receipt that says it is a TEST
+            submission; True otherwise.
+        """
+        try:
+            meta = json.loads((submit_dir / _SIDECAR).read_text())
+        except (OSError, ValueError):
+            meta = None
+        if isinstance(meta, dict) and (
+            meta.get("environment") != self.settings.environment.value
+            or meta.get("account") != self.settings.credentials.username
+        ):
+            return False
+        return not (
+            self.settings.environment is Environment.PRODUCTION
+            and any(_TEST_RECEIPT in info.lower() for info in receipt.infos)
+        )
+
+    def _recover_receipt(
+        self, run_dir: Path | None
+    ) -> tuple[_Receipt, Path] | None:
+        """Find this row's newest earlier successful receipt.
+
+        Only ``<output_dir>/previous-attempts/<n>-<time>/reads/<this
+        row's run dir name>/submit/receipt.xml`` is considered, newest
+        (highest ``n``) first; nothing outside ``output_dir`` is ever
+        read.
+
+        Args:
+            run_dir: Webin-CLI's directory for this manifest, if known.
+
+        Returns:
+            ``(receipt, path)`` of the newest receipt with
+            ``success="true"`` and accessions that passes
+            :meth:`_same_service`, or None.
+        """
+        name = run_dir.name if run_dir is not None else _safe_name(self.alias)
+        for _, folder in self._previous_attempts():
+            submit_dir = folder / _CONTEXT / name / "submit"
+            receipt = _read_receipt(submit_dir / "receipt.xml")
+            if (
+                receipt is not None
+                and receipt.success is True
+                and receipt.accessions
+                and self._same_service(submit_dir, receipt)
+            ):
+                return receipt, submit_dir / "receipt.xml"
+        return None
 
     def _file_errors(self, path: Path, offset: int = 0) -> list[str]:
         """Collect ``ERROR:`` messages from a report file.
@@ -1381,6 +1518,8 @@ class WebinCliTask:
                         stderr=subprocess.STDOUT,
                         env=env,
                         start_new_session=True,
+                        close_fds=True,
+                        pass_fds=tuple(self.settings.pass_fds),
                     )
                 except OSError as exc:
                     message = (
@@ -1592,8 +1731,12 @@ class WebinCliTask:
         """
         run_dir = self._run_dir()
         receipt = None
+        receipt_path = None
         if self.mode is Mode.SUBMIT and run_dir is not None:
-            receipt = _read_receipt(run_dir / "submit" / "receipt.xml")
+            receipt_path = run_dir / "submit" / "receipt.xml"
+            if receipt_path.is_file():
+                self._write_sidecar(receipt_path.parent)
+            receipt = _read_receipt(receipt_path)
         if receipt is not None:
             notes += receipt.infos
         if self._cancel.is_set() and (code == 0 or stopped is None):
@@ -1602,17 +1745,44 @@ class WebinCliTask:
                 "finished; this is its real result."
             )
         if code == 0:
-            return self._success(receipt, capture, notes, start)
+            return self._success(receipt, capture, notes, start, run_dir)
+        if (
+            receipt is not None
+            and receipt.success is True
+            and receipt.accessions
+        ):
+            # ENA accepted it before Webin-CLI was stopped or failed.
+            how = {
+                "cancelled": "was cancelled",
+                "timeout": "timed out and was stopped",
+            }.get(stopped or "", f"exited with code {code}")
+            notes.append(
+                f"Webin-CLI {how}, but this attempt's receipt "
+                f"({receipt_path}) shows ENA accepted the submission; "
+                "the accessions come from it."
+            )
+            return self._result(
+                Status.SUBMITTED,
+                start,
+                accessions=receipt.accessions,
+                notes=notes,
+            )
         if stopped == "cancelled":
             message = "Cancelled while Webin-CLI was running."
+            warnings = []
             if self.mode is Mode.SUBMIT:
                 message = (
                     "Cancelled while Webin-CLI was submitting; whether "
                     "ENA received the submission is unknown. "
                     + self._portal_hint()
                 )
+                warnings = [self._unknown_warning()]
             return self._result(
-                Status.CANCELLED, start, errors=[message], notes=notes
+                Status.CANCELLED,
+                start,
+                errors=[message],
+                notes=notes,
+                warnings=warnings,
             )
         if stopped == "timeout":
             return self._timed_out(notes, start)
@@ -1669,6 +1839,9 @@ class WebinCliTask:
             start,
             errors=[message],
             notes=notes,
+            warnings=(
+                [self._unknown_warning()] if self.mode is Mode.SUBMIT else []
+            ),
             retryable=self.mode is Mode.VALIDATE,
         )
 
@@ -1678,6 +1851,7 @@ class WebinCliTask:
         capture: _Capture,
         notes: list[str],
         start: float,
+        run_dir: Path | None,
     ) -> TaskResult:
         """Build the result of a run that exited with code 0.
 
@@ -1685,11 +1859,27 @@ class WebinCliTask:
         this attempt's receipt saying ``success="true"``, or accession
         lines or the "completed successfully" message on stdout.
 
+        "Nothing to submit" is the one case where the evidence comes
+        from an earlier attempt. Webin-CLI prints it only when this
+        exact bundle is listed in ``<output_dir>/submit.json``, which
+        it writes after a submission ENA accepted from this folder. The
+        newest receipt with ``success="true"`` set aside from this
+        row's run dir in the same folder is ENA's own record of that
+        submission, so reporting its accessions (with a warning that
+        they were not issued now) still rests on ENA's evidence, not on
+        a guess. It assumes, as the caller guarantees, that
+        ``output_dir`` is used for one row, one service and one
+        account only; as a safeguard nothing outside ``output_dir`` is
+        searched, a receipt whose sidecar names another service or
+        account is ignored, and a production run never uses a receipt
+        that calls itself a TEST submission.
+
         Args:
             receipt: This attempt's receipt, if any.
             capture: Remembered output.
             notes: Notes collected so far.
             start: ``time.monotonic()`` when the run began.
+            run_dir: Webin-CLI's directory for this manifest, if known.
 
         Returns:
             VALIDATED or SUBMITTED, or FAILED (not retryable) when a
@@ -1724,14 +1914,37 @@ class WebinCliTask:
             return self._result(
                 Status.SUBMITTED, start, accessions=accessions, notes=notes
             )
+        portal = _PORTALS[self.settings.environment]
         if capture.nothing_to_submit:
+            found = self._recover_receipt(run_dir)
+            if found is not None:
+                earlier, path = found
+                message = (
+                    "Webin-CLI reported this row as already submitted "
+                    "from this folder; the accessions were recovered "
+                    f"from the earlier receipt at {path} (not issued now)."
+                )
+                return self._result(
+                    Status.SUBMITTED,
+                    start,
+                    accessions=earlier.accessions,
+                    notes=[*notes, message],
+                    warnings=[message],
+                )
             message = (
                 "Nothing was sent: Webin-CLI says 'Nothing to submit. "
                 "Submission(s) may have already been sent.' It believes "
                 "this row was already submitted from this output folder "
-                f"({self.output_dir}; see its submit.json). Its "
-                "accessions are in the earlier report.md / results.tsv "
-                f"or the Webin portal ({_PORTALS[self.settings.environment]})."
+                f"({self.output_dir}; see its submit.json), but no "
+                "earlier receipt with accessions was found there. An "
+                "earlier record may be in the history/ folder beside "
+                f"results.tsv, or in the Webin portal ({portal})."
+            )
+            warning = (
+                f"{self._label()} was not sent: Webin-CLI says it was "
+                "already submitted, but its accessions were not found; "
+                f"check the Webin portal ({portal}) for this row before "
+                "running submit again."
             )
         else:
             message = (
@@ -1739,6 +1952,11 @@ class WebinCliTask:
                 "printed no accession, so the outcome is unknown. "
                 + self._portal_hint()
             )
+            warning = self._unknown_warning()
         return self._result(
-            Status.FAILED, start, errors=[message], notes=notes
+            Status.FAILED,
+            start,
+            errors=[message],
+            notes=notes,
+            warnings=[warning],
         )

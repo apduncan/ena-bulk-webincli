@@ -5,6 +5,7 @@ import hashlib
 import http.client
 import io
 import itertools
+import json
 import os
 import stat
 import threading
@@ -776,6 +777,8 @@ def test_task_validate_ok(fake_webin, webin_settings, tmp_path):
     assert result.attempts == 1
     assert result.row == 7
     assert result.environment is Environment.TEST
+    assert result.account == fake_webin.username
+    assert result.warnings == []
     assert result.duration > 0
     assert result.log_path == tmp_path / "logs" / "s1.log"
     log = result.log_path.read_text()
@@ -877,6 +880,10 @@ def test_task_submit_without_evidence_is_unknown_failure(
     assert "outcome is unknown" in result.errors[0]
     assert TEST_PORTAL in result.errors[0]
     assert str(task.log_path) in result.errors[0]
+    assert result.warnings == [
+        "Submission state unknown for row 7 ('s1'): check the Webin portal "
+        f"({TEST_PORTAL}) for this row before running submit again."
+    ]
 
 
 def test_task_submit_receipt_success_false(
@@ -913,12 +920,18 @@ def test_task_already_submitted_is_a_failure(
     assert result.accessions == {}
     assert result.errors[0].startswith("Nothing was sent")
     assert str(task.output_dir) in result.errors[0]
+    assert "no earlier receipt with accessions was found" in result.errors[0]
+    assert "history/ folder beside results.tsv" in result.errors[0]
+    assert TEST_PORTAL in result.errors[0]
+    [warning] = result.warnings
+    assert warning.startswith("row 7 ('s1') was not sent")
+    assert TEST_PORTAL in warning
 
 
 def test_task_second_submit_in_same_dir_is_nothing_to_submit(
     fake_webin, webin_settings, tmp_path
 ):
-    """A repeat submit is refused by Webin-CLI and its old receipt ignored."""
+    """A repeat submit recovers the accessions of the earlier receipt."""
     fake_webin.set_scenarios({"s1": "ok"})
     first = make_task(
         fake_webin, webin_settings, tmp_path, "s1", Mode.SUBMIT
@@ -926,11 +939,20 @@ def test_task_second_submit_in_same_dir_is_nothing_to_submit(
     assert first.status is Status.SUBMITTED
     again = make_task(fake_webin, webin_settings, tmp_path, "s1", Mode.SUBMIT)
     second = again.run()
-    assert second.status is Status.FAILED
-    assert second.accessions == {}
-    assert second.errors[0].startswith("Nothing was sent")
-    moved = list((again.output_dir / "previous-attempts").rglob("receipt.xml"))
-    assert len(moved) == 1
+    [moved] = list(
+        (again.output_dir / "previous-attempts").rglob("receipt.xml")
+    )
+    assert second.status is Status.SUBMITTED
+    assert second.retryable is False
+    assert second.accessions == first.accessions
+    message = (
+        "Webin-CLI reported this row as already submitted from this "
+        "folder; the accessions were recovered from the earlier receipt "
+        f"at {moved} (not issued now)."
+    )
+    assert second.warnings == [message]
+    assert message in second.notes
+    assert second.errors == []
 
 
 def test_task_stale_receipt_is_not_this_runs_result(
@@ -1726,3 +1748,351 @@ def test_task_replaced_webin_cli_report_is_read_from_start(
     )
     result = task.run()
     assert result.errors == ["rewritten"]
+
+
+def test_task_account_set_on_every_result(
+    fake_webin, webin_settings, tmp_path
+):
+    """Every result names the Webin account, never the password."""
+    fake_webin.set_scenarios({"s1": "user_error", "s2": "ok"})
+    results = [
+        make_task(fake_webin, webin_settings, tmp_path, "s1").run(),
+        make_task(fake_webin, webin_settings, tmp_path / "b", "s2").run(),
+        make_task(
+            fake_webin,
+            replace(webin_settings, java_mem="bad"),
+            tmp_path / "c",
+            "s2",
+        ).run(),
+    ]
+    cancelled = make_task(fake_webin, webin_settings, tmp_path / "d", "s2")
+    cancelled.cancel()
+    results.append(cancelled.run())
+    assert [r.status for r in results] == [
+        Status.FAILED,
+        Status.VALIDATED,
+        Status.FAILED,
+        Status.CANCELLED,
+    ]
+    assert {r.account for r in results} == {fake_webin.username}
+    assert all(r.warnings == [] for r in results)
+
+
+def _cancel_when_started(fake_webin, task):
+    thread, box = run_in_thread(task)
+    fake_webin.wait_started(task.output_dir)
+    marker = task.output_dir / "reads" / "s1" / "submit" / "receipt.xml"
+    fake_webin.wait_for_file(marker)
+    task.cancel()
+    thread.join(10)
+    return box[0]
+
+
+def test_task_cancelled_after_receipt_is_submitted(
+    fake_webin, webin_settings, tmp_path
+):
+    """A submit stopped after ENA accepted it reports its accessions."""
+    fake_webin.set_scenarios({"s1": "receipt_then_hang"})
+    task = make_task(fake_webin, webin_settings, tmp_path, "s1", Mode.SUBMIT)
+    result = _cancel_when_started(fake_webin, task)
+    assert result.status is Status.SUBMITTED
+    assert result.accessions["run"] == "ERR0000001"
+    receipt = task.output_dir / "reads" / "s1" / "submit" / "receipt.xml"
+    assert (
+        f"Webin-CLI was cancelled, but this attempt's receipt ({receipt}) "
+        "shows ENA accepted the submission; the accessions come from it."
+    ) in result.notes
+    assert result.errors == []
+    assert fake_webin.invocations()[0]["killed"] is True
+
+
+def test_task_timed_out_after_receipt_is_submitted(
+    fake_webin, webin_settings, tmp_path, monkeypatch
+):
+    """A submit that timed out after ENA accepted it is SUBMITTED."""
+    fake_webin.set_scenarios({"s1": "receipt_then_hang"})
+    settings = replace(webin_settings, timeout=0.2)
+    task = make_task(fake_webin, settings, tmp_path, "s1", Mode.SUBMIT)
+    real_wait = WebinCliTask._wait
+    receipt = task.output_dir / "reads" / "s1" / "submit" / "receipt.xml"
+
+    def wait_for_receipt_first(self, proc, reader, start):
+        # make the timeout fire only once the receipt exists
+        fake_webin.wait_for_file(receipt)
+        return real_wait(self, proc, reader, start)
+
+    monkeypatch.setattr(WebinCliTask, "_wait", wait_for_receipt_first)
+    result = task.run()
+    assert result.status is Status.SUBMITTED
+    assert result.accessions["submission"] == "ERA0000001"
+    assert any("timed out and was stopped" in n for n in result.notes)
+
+
+def test_task_failure_after_accepted_receipt_is_submitted(
+    fake_webin, webin_settings, tmp_path
+):
+    """A non-zero exit after a success receipt still counts as submitted."""
+    receipt = (
+        '<RECEIPT success="true"><RUN accession="ERR77"/>'
+        '<SUBMISSION accession="ERA77"/></RECEIPT>'
+    )
+    fake_webin.set_scenarios(
+        {
+            "s1": {
+                "outcome": "exit",
+                "code": 1,
+                "files": {"submit/receipt.xml": receipt},
+            }
+        }
+    )
+    task = make_task(fake_webin, webin_settings, tmp_path, "s1", Mode.SUBMIT)
+    result = task.run()
+    assert result.status is Status.SUBMITTED
+    assert result.accessions == {"run": "ERR77", "submission": "ERA77"}
+    assert any("exited with code 1" in n for n in result.notes)
+
+
+def test_task_cancelled_submit_without_receipt_warns(
+    fake_webin, webin_settings, tmp_path
+):
+    """A stopped submit with no receipt carries the unknown-state warning."""
+    fake_webin.set_scenarios({"s1": "hang"})
+    task = make_task(fake_webin, webin_settings, tmp_path, "s1", Mode.SUBMIT)
+    thread, box = run_in_thread(task)
+    fake_webin.wait_started(task.output_dir)
+    task.cancel()
+    thread.join(10)
+    [result] = box
+    assert result.status is Status.CANCELLED
+    assert result.warnings == [task._unknown_warning()]
+    assert "Submission state unknown for row 7 ('s1')" in result.warnings[0]
+
+
+def test_task_timed_out_submit_without_receipt_warns(
+    fake_webin, webin_settings, tmp_path
+):
+    """A timed-out submit with no receipt carries the warning; validate not."""
+    fake_webin.set_scenarios({"*": "hang"})
+    settings = replace(webin_settings, timeout=0.3)
+    submit = make_task(fake_webin, settings, tmp_path, "s1", Mode.SUBMIT)
+    validate = make_task(fake_webin, settings, tmp_path / "v", "s1")
+    assert submit.run().warnings == [submit._unknown_warning()]
+    assert validate.run().warnings == []
+
+
+def test_task_recovery_after_cancel_then_resubmit(
+    fake_webin, webin_settings, tmp_path
+):
+    """Cancel after acceptance, then a resubmit recovers the accessions."""
+    fake_webin.set_scenarios(
+        {
+            "s1": {
+                "outcome": "receipt_then_hang",
+                "accessions": {"experiment": "ERX5", "run": "ERR5"},
+            }
+        }
+    )
+    task = make_task(fake_webin, webin_settings, tmp_path, "s1", Mode.SUBMIT)
+    first = _cancel_when_started(fake_webin, task)
+    assert first.status is Status.SUBMITTED
+    fake_webin.set_scenarios({"s1": "ok"})
+    second = make_task(
+        fake_webin, webin_settings, tmp_path, "s1", Mode.SUBMIT
+    ).run()
+    assert second.status is Status.SUBMITTED
+    assert second.accessions == {"experiment": "ERX5", "run": "ERR5"}
+    assert "recovered from the earlier receipt" in second.warnings[0]
+
+
+def test_task_recovery_uses_newest_receipt(
+    fake_webin, webin_settings, tmp_path
+):
+    """Recovery picks the newest set-aside receipt, even within a second."""
+    for i in (1, 2):
+        fake_webin.set_scenarios(
+            {
+                "s1": {
+                    "outcome": "ok",
+                    "ignore_submit_json": True,
+                    "accessions": {"run": f"ERR{i}", "submission": f"ERA{i}"},
+                }
+            }
+        )
+        result = make_task(
+            fake_webin, webin_settings, tmp_path, "s1", Mode.SUBMIT
+        ).run()
+        assert result.accessions["run"] == f"ERR{i}"
+    fake_webin.set_scenarios({"s1": "ok"})
+    task = make_task(fake_webin, webin_settings, tmp_path, "s1", Mode.SUBMIT)
+    result = task.run()
+    assert result.status is Status.SUBMITTED
+    assert result.accessions == {"run": "ERR2", "submission": "ERA2"}
+    folders = sorted(
+        p.name for p in (task.output_dir / "previous-attempts").iterdir()
+    )
+    assert [f.split("-")[0] for f in folders] == ["000001", "000002"]
+    assert folders[1] in result.warnings[0]
+
+
+def _plant_previous(task, folder, row_dir, receipt, sidecar=None):
+    submit = task.output_dir / "previous-attempts" / folder / "reads"
+    submit = submit / row_dir / "submit"
+    submit.mkdir(parents=True)
+    (submit / "receipt.xml").write_text(receipt)
+    if sidecar is not None:
+        (submit / "receipt.bulk-webincli.json").write_text(sidecar)
+
+
+GOOD_RECEIPT = (
+    '<RECEIPT success="true"><RUN accession="ERR42"/>'
+    '<SUBMISSION accession="ERA42"/></RECEIPT>'
+)
+
+
+def test_task_recovery_ignores_other_rows_and_bad_receipts(
+    fake_webin, webin_settings, tmp_path
+):
+    """Only this row's successful receipts with accessions are used."""
+    task = make_task(fake_webin, webin_settings, tmp_path, "s1", Mode.SUBMIT)
+    _plant_previous(task, "000009-x", "other", GOOD_RECEIPT)
+    _plant_previous(
+        task, "000008-x", "s1", GOOD_RECEIPT.replace('"true"', '"false"')
+    )
+    _plant_previous(task, "000007-x", "s1", '<RECEIPT success="true"/>')
+    _plant_previous(task, "notanattempt", "s1", GOOD_RECEIPT)
+    fake_webin.set_scenarios({"s1": "already_submitted"})
+    result = task.run()
+    assert result.status is Status.FAILED
+    assert result.accessions == {}
+
+
+def test_task_recovery_finds_older_valid_receipt(
+    fake_webin, webin_settings, tmp_path
+):
+    """Newer unusable receipts are skipped in favour of an older good one."""
+    task = make_task(fake_webin, webin_settings, tmp_path, "s1", Mode.SUBMIT)
+    _plant_previous(task, "000001-x", "s1", GOOD_RECEIPT)
+    _plant_previous(task, "000002-x", "s1", "<RECEIPT garbled")
+    fake_webin.set_scenarios({"s1": "already_submitted"})
+    result = task.run()
+    assert result.status is Status.SUBMITTED
+    assert result.accessions == {"run": "ERR42", "submission": "ERA42"}
+    assert "000001-x" in result.warnings[0]
+
+
+@pytest.mark.parametrize(
+    "sidecar",
+    [
+        '{"environment": "production", "account": "Webin-00000"}',
+        '{"environment": "test", "account": "Webin-99999"}',
+    ],
+)
+def test_task_recovery_ignores_other_service_or_account(
+    fake_webin, webin_settings, tmp_path, sidecar
+):
+    """A receipt recorded for another service or account is never used."""
+    task = make_task(fake_webin, webin_settings, tmp_path, "s1", Mode.SUBMIT)
+    _plant_previous(task, "000001-x", "s1", GOOD_RECEIPT, sidecar)
+    fake_webin.set_scenarios({"s1": "already_submitted"})
+    assert task.run().status is Status.FAILED
+
+
+def test_task_recovery_accepts_matching_sidecar(
+    fake_webin, webin_settings, tmp_path
+):
+    """A receipt whose sidecar matches service and account is used."""
+    task = make_task(fake_webin, webin_settings, tmp_path, "s1", Mode.SUBMIT)
+    _plant_previous(
+        task,
+        "000001-x",
+        "s1",
+        GOOD_RECEIPT,
+        '{"environment": "test", "account": "Webin-00000"}',
+    )
+    fake_webin.set_scenarios({"s1": "already_submitted"})
+    assert task.run().accessions == {"run": "ERR42", "submission": "ERA42"}
+
+
+def test_task_production_never_recovers_test_receipt(
+    fake_webin, webin_settings, tmp_path
+):
+    """A production run ignores a receipt that says it is a TEST one."""
+    settings = replace(webin_settings, environment=Environment.PRODUCTION)
+    task = make_task(fake_webin, settings, tmp_path, "s1", Mode.SUBMIT)
+    _plant_previous(task, "000001-x", "s1", RECEIPT)
+    fake_webin.set_scenarios({"s1": "already_submitted"})
+    result = task.run()
+    assert result.status is Status.FAILED
+    assert "https://www.ebi.ac.uk/ena/submit/webin/" in result.errors[0]
+    plain = make_task(fake_webin, settings, tmp_path / "p", "s1", Mode.SUBMIT)
+    _plant_previous(plain, "000001-x", "s1", GOOD_RECEIPT)
+    assert plain.run().status is Status.SUBMITTED
+
+
+def test_task_sidecar_records_service_and_moves_with_receipt(
+    fake_webin, webin_settings, tmp_path
+):
+    """Each attempt's receipt gets a sidecar that is set aside with it."""
+    fake_webin.set_scenarios(
+        {"s1": {"outcome": "ok", "ignore_submit_json": True}}
+    )
+    task = make_task(fake_webin, webin_settings, tmp_path, "s1", Mode.SUBMIT)
+    task.run()
+    sidecar = task.output_dir / "reads/s1/submit/receipt.bulk-webincli.json"
+    data = json.loads(sidecar.read_text())
+    assert data["environment"] == "test"
+    assert data["account"] == fake_webin.username
+    assert fake_webin.password not in sidecar.read_text()
+    task.run()
+    moved = list((task.output_dir / "previous-attempts").rglob(sidecar.name))
+    assert len(moved) == 1
+
+
+def test_task_pass_fds_are_inherited_and_others_closed(
+    fake_webin, webin_settings, tmp_path
+):
+    """Only the fds in pass_fds reach Webin-CLI; others stay closed."""
+    handle = (tmp_path / "f").open("w")
+    passed = os.dup2(handle.fileno(), 251)
+    other = os.dup2(handle.fileno(), 252)  # inheritable but not passed
+    try:
+        assert os.get_inheritable(other)
+        fake_webin.set_scenarios(
+            {"s1": {"outcome": "ok", "report_fds": [251, 252]}}
+        )
+        settings = replace(webin_settings, pass_fds=(passed,))
+        result = make_task(fake_webin, settings, tmp_path, "s1").run()
+        assert result.status is Status.VALIDATED
+        [call] = fake_webin.invocations()
+        assert call["open_fds"] == {"251": True, "252": False}
+    finally:
+        os.close(passed)
+        os.close(other)
+        handle.close()
+
+
+def test_task_pass_fds_keeps_lock_held_by_running_jvm(
+    fake_webin, webin_settings, tmp_path
+):
+    """An inherited flock stays held while the JVM runs, then is freed."""
+    import fcntl
+
+    lock_path = tmp_path / "out.lock"
+    fd = os.open(lock_path, os.O_RDWR | os.O_CREAT)
+    fcntl.flock(fd, fcntl.LOCK_EX)
+    fake_webin.set_scenarios({"s1": "hang"})
+    settings = replace(webin_settings, pass_fds=(fd,))
+    task = make_task(fake_webin, settings, tmp_path, "s1")
+    thread, box = run_in_thread(task)
+    fake_webin.wait_started(task.output_dir)
+    os.close(fd)  # the tool "dies": only the JVM still holds the lock
+    probe = os.open(lock_path, os.O_RDWR)
+    try:
+        with pytest.raises(BlockingIOError):
+            fcntl.flock(probe, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        task.cancel()
+        thread.join(10)
+        assert box[0].status is Status.CANCELLED
+        fcntl.flock(probe, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    finally:
+        os.close(probe)

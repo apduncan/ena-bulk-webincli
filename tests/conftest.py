@@ -39,7 +39,8 @@ None), ``outcome``, ``start`` and ``end`` (``time.time()`` floats),
 ``password_in_env`` (that variable was set), ``password_env_matches``
 (it held ``FAKE_PASSWORD``), ``password_in_argv`` (the password
 appeared anywhere in argv), ``killed`` (present and true if it was
-stopped by SIGTERM), ``count`` (``flaky`` only: this run's number).
+stopped by SIGTERM), ``count`` (``flaky`` only: this run's number),
+``open_fds`` (only with the ``report_fds`` option).
 Processes killed with SIGKILL write no record.
 
 Like the real jar, a successful submit records the manifest's checksum

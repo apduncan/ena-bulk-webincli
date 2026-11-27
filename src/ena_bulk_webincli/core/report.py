@@ -482,6 +482,16 @@ def _next_steps(info: RunInfo, results: Sequence[TaskResult]) -> str:
     submit = info.command == Mode.SUBMIT.value
     test = info.environment is Environment.TEST
     steps: list[str] = []
+    lead: list[str] = []
+    if any(r.warnings and not r.status.ok for r in results):
+        lead.append(
+            "**First** check the rows marked **Attention** at the top in "
+            "the Webin portal: their outcome at ENA is unknown, and "
+            "running the command again before that could submit them a "
+            "second time."
+        )
+    elif any(r.warnings for r in results):
+        lead.append("Read the **Attention** notes at the top first.")
     if info.interrupted or Status.CANCELLED in statuses:
         steps.append(
             "The run did not finish. Run the same command again to "
@@ -529,6 +539,7 @@ def _next_steps(info: RunInfo, results: Sequence[TaskResult]) -> str:
             "Remember that accessions from the TEST service are "
             "temporary; do not use them in publications."
         )
+    steps = [*lead, *steps]
     return "## What to do next\n\n" + "\n".join(f"- {s}" for s in steps)
 
 

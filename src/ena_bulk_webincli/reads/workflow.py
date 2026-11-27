@@ -44,6 +44,7 @@ look already done.
 
 import contextlib
 import dataclasses
+import errno
 import fcntl
 import filecmp
 import hashlib
@@ -119,6 +120,11 @@ _MEMORY_UNITS: dict[str, int] = {
 }
 _NAME_KEYS: frozenset[str] = frozenset({"experiment_name", "name"})
 _ARCHIVE_RE = re.compile(r"(\d{8}-\d{6})(?:-(\d+))?")
+_FINGERPRINT_RE = re.compile(r"[0-9a-f]{32}:[0-9a-f]{32}")
+_SAMPLE_BYTES = 1024 * 1024
+"""Bytes read from each end of a data file for its fingerprint."""
+_ROW_ALIAS_RE = re.compile(r"row \d+")
+"""Alias of a row that could not be parsed."""
 _ERROR_STOP_NOTE: str = (
     "Not finished because the run stopped on an unexpected error."
 )
@@ -237,23 +243,53 @@ def output_dir(sheet: Path, out: Path | None = None) -> Path:
     return default_out_dir(sheet) if out is None else out.resolve()
 
 
+@dataclass(frozen=True)
+class OutputLock:
+    """A held lock on an output directory.
+
+    Attributes:
+        fd: The locked file descriptor; pass it to Webin-CLI processes
+            (``WebinCliSettings.pass_fds``) so that the lock stays held
+            while any of them is still running. None if the file system
+            does not support locking.
+        warning: Why the directory could not be locked, if it could
+            not; the run carries on without the lock.
+    """
+
+    fd: int | None
+    warning: str | None = None
+
+    @property
+    def pass_fds(self) -> tuple[int, ...]:
+        """File descriptors to hand down to Webin-CLI processes."""
+        return () if self.fd is None else (self.fd,)
+
+
+_HELD_ERRNOS = frozenset({errno.EAGAIN, errno.EWOULDBLOCK, errno.EACCES})
+"""``flock`` errors meaning someone else holds the lock."""
+
+
 @contextlib.contextmanager
-def lock_output(root: Path) -> Iterator[None]:
+def lock_output(root: Path) -> Iterator[OutputLock]:
     """Hold an exclusive lock on an output directory.
 
     The directory is created if needed. The lock is an advisory
-    ``flock`` on ``<root>/.lock``, released when the block ends or the
-    process dies.
+    ``flock`` on ``<root>/.lock``. It is released when the block ends,
+    or when the last process holding the descriptor exits: Webin-CLI
+    processes given :attr:`OutputLock.pass_fds` keep it held after a
+    hard kill of this tool, so a new run cannot start while they still
+    submit. On file systems without locking (some NFS or Lustre
+    mounts) the run carries on with a warning.
 
     Args:
         root: The output directory.
 
     Yields:
-        Nothing; the lock is held while the block runs.
+        The lock.
 
     Raises:
         SetupError: If the directory cannot be created, or another run
-            holds the lock.
+            (or Webin-CLI left over from one) holds the lock.
     """
     layout = OutputLayout(root)
     try:
@@ -267,14 +303,27 @@ def lock_output(root: Path) -> Iterator[None]:
     try:
         try:
             fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            raise SetupError(
-                f"Another bulk-webincli run is using {root}. Wait for it "
-                "to finish (two runs must never share an output "
-                "directory), or choose another --out."
-            ) from None
+        except OSError as exc:
+            if exc.errno in _HELD_ERRNOS:
+                raise SetupError(
+                    f"Another bulk-webincli run is using {root}, or "
+                    "Webin-CLI processes left over from an interrupted "
+                    "run are still working there (look for them with "
+                    "`pgrep -af webin-cli`). Wait for them to finish (two "
+                    "runs must never share an output directory), or "
+                    "choose another --out."
+                ) from None
+            yield OutputLock(
+                fd=None,
+                warning=(
+                    f"Could not lock {layout.lock} ({exc.strerror or exc}): "
+                    "this file system does not support locking. Make sure "
+                    f"only one run at a time uses {root}."
+                ),
+            )
+            return
         try:
-            yield
+            yield OutputLock(fd=handle)
         finally:
             fcntl.flock(handle, fcntl.LOCK_UN)
     finally:
@@ -573,24 +622,96 @@ def _check_sheet_location(sheet: Path, layout: OutputLayout) -> None:
 def row_fingerprint(read: ReadRow, data_dir: Path) -> str:
     """Fingerprint what would be sent for a row.
 
+    The fingerprint must not change when the project is moved, copied
+    or mounted elsewhere, or its files merely touched, so it uses no
+    absolute path and no modification time. It has two parts, so that
+    messages can say what changed: ``<manifest>:<data>``, each the
+    first 32 hex digits of a SHA-256.
+
+    * manifest: the manifest text, which holds every field and the data
+      file paths as written in the sheet;
+    * data: for each data file in order, its size and the bytes of its
+      first and last MiB (the whole file if smaller). Only up to 2 MiB
+      is read per file, so this stays cheap for large files.
+
     Args:
         read: The parsed row.
         data_dir: Directory relative data file paths are relative to.
 
     Returns:
-        The SHA-256 of the manifest text and, for each data file, its
-        resolved path, size and modification time in nanoseconds.
+        The fingerprint.
     """
-    digest = hashlib.sha256(render_manifest(read).encode("utf-8"))
+    manifest = hashlib.sha256(render_manifest(read).encode("utf-8"))
+    data = hashlib.sha256()
     for file in read.files:
-        path = resolve_file(file.path, data_dir)
-        try:
-            info = path.stat()
-            identity = f"{info.st_size}\0{info.st_mtime_ns}"
-        except OSError:
-            identity = "missing"
-        digest.update(f"\0{path}\0{identity}".encode("utf-8", "replace"))
-    return digest.hexdigest()
+        data.update(_file_identity(resolve_file(file.path, data_dir)))
+    return f"{manifest.hexdigest()[:32]}:{data.hexdigest()[:32]}"
+
+
+def _file_identity(path: Path) -> bytes:
+    """Summarise a data file cheaply.
+
+    Args:
+        path: The file.
+
+    Returns:
+        Its size, then the SHA-256 of its first and last
+        :data:`_SAMPLE_BYTES` (all of it if smaller); a fixed marker if
+        it cannot be read.
+    """
+    try:
+        with path.open("rb") as handle:
+            size = os.fstat(handle.fileno()).st_size
+            digest = hashlib.sha256(handle.read(_SAMPLE_BYTES))
+            if size > 2 * _SAMPLE_BYTES:
+                handle.seek(size - _SAMPLE_BYTES)
+                digest.update(handle.read(_SAMPLE_BYTES))
+            elif size > _SAMPLE_BYTES:
+                digest.update(handle.read())
+    except OSError:
+        return b"unreadable\0"
+    return f"{size}\0".encode() + digest.digest()
+
+
+def fingerprint_parts(fingerprint: str | None) -> tuple[str, str] | None:
+    """Split a fingerprint made by :func:`row_fingerprint`.
+
+    Args:
+        fingerprint: A stored fingerprint, possibly from an older
+            version of this tool in another format.
+
+    Returns:
+        ``(manifest part, data part)``, or None if the fingerprint is
+        missing or not in the current format (so nothing can be said
+        about what changed).
+    """
+    if fingerprint is None or _FINGERPRINT_RE.fullmatch(fingerprint) is None:
+        return None
+    manifest, data = fingerprint.split(":")
+    return manifest, data
+
+
+def describe_change(earlier: str | None, now: str | None) -> str | None:
+    """Say what changed between two fingerprints of a row.
+
+    Args:
+        earlier: The fingerprint recorded with an earlier outcome.
+        now: The row's fingerprint now.
+
+    Returns:
+        ``"the sheet row differs"``, ``"a data file differs"``, both
+        joined with "and", or None if nothing is known to have changed
+        (equal, or either fingerprint missing or in an old format).
+    """
+    before, after = fingerprint_parts(earlier), fingerprint_parts(now)
+    if before is None or after is None:
+        return None
+    changes = []
+    if before[0] != after[0]:
+        changes.append("the sheet row differs")
+    if before[1] != after[1]:
+        changes.append("a data file differs")
+    return " and ".join(changes) or None
 
 
 def _write(read: ReadRow, layout: OutputLayout) -> Path:
@@ -646,6 +767,8 @@ class RunPlan:
         mode: Validate or submit.
         environment: The submission service.
         records: The ledger as it was before this run.
+        record_exists: Whether ``results.tsv`` existed before this run
+            (False: this run starts a new record).
         decided: Results already known before running, keyed by row
             number: ``PREFLIGHT_FAILED`` and ``SKIPPED`` rows.
         to_run: Rows to send to Webin-CLI, in sheet order.
@@ -655,6 +778,7 @@ class RunPlan:
     mode: Mode
     environment: Environment
     records: dict[LedgerKey, TaskResult] = field(default_factory=dict)
+    record_exists: bool = False
     decided: dict[int, TaskResult] = field(default_factory=dict)
     to_run: tuple[CheckedRow, ...] = ()
 
@@ -669,6 +793,15 @@ class RunPlan:
         """
         return sum(1 for r in self.decided.values() if r.status is status)
 
+    @property
+    def submitted_before(self) -> int:
+        """Number of objects the record shows submitted to this service."""
+        return sum(
+            1
+            for record in self.records.values()
+            if record.environment is self.environment and is_submitted(record)
+        )
+
 
 def plan_run(
     prepared: Prepared,
@@ -676,13 +809,15 @@ def plan_run(
     environment: Environment,
     *,
     rerun: bool = False,
+    new_record: bool = False,
 ) -> RunPlan:
     """Decide which rows to run, from the record in ``results.tsv``.
 
     For each row the record for this service decides:
 
     * submitted: never sent again, whatever the mode; ``SKIPPED`` with
-      its accessions, plus a warning if the row changed since;
+      its accessions, plus a warning if the row is known to have
+      changed since;
     * validated (validate only): ``SKIPPED`` if the row's fingerprint
       is unchanged and ``rerun`` is not set, else validated again;
     * anything else, or no record: run.
@@ -696,21 +831,24 @@ def plan_run(
         environment: The submission service.
         rerun: Validate again rows validated before (never applies to
             submitted rows).
+        new_record: For a submit without an existing record, go ahead
+            even if a sibling output folder records submissions of rows
+            with the same names.
 
     Returns:
         The plan.
 
     Raises:
-        SetupError: If the existing ledger cannot be read.
+        SetupError: If the existing ledger cannot be read, records a
+            submission without saying to which service, or (submit
+            only, new record) a sibling folder's record already has
+            rows of this sheet submitted to this service.
     """
-    try:
-        records = read_ledger(prepared.layout.results)
-    except LedgerError as exc:
-        raise SetupError(
-            f"{exc} This file is the record of earlier runs, so it is "
-            "never overwritten: fix it, or move it away to start a new "
-            "record (or choose another --out)."
-        ) from exc
+    exists = prepared.layout.results.is_file()
+    records = _read_record(prepared.layout.results)
+    _check_services(prepared.layout.results, records)
+    if mode is Mode.SUBMIT and not exists and not new_record:
+        _check_siblings(prepared, environment)
     service = environment.value.upper()
     decided: dict[int, TaskResult] = {}
     to_run: list[CheckedRow] = []
@@ -735,16 +873,14 @@ def plan_run(
                 carry_forward(record),
                 row=row.number,
             )
-            changed = (
-                record.fingerprint is not None
-                and record.fingerprint != row.fingerprint
-            )
-            if is_submitted(record) and changed:
+            change = describe_change(record.fingerprint, row.fingerprint)
+            if is_submitted(record) and change is not None:
                 skipped.warnings.append(
                     f"This row has changed since it was submitted to ENA "
-                    f"{service}{_as(record)} and was NOT sent again. To "
-                    "deposit the changed data, give the row a new "
-                    "experiment_name."
+                    f"{service}{_as(record)} ({change}) and was NOT sent "
+                    "again. If you meant to deposit different data, give "
+                    "the row a new experiment_name; if not, nothing needs "
+                    "doing."
                 )
             decided[row.number] = skipped
         else:
@@ -754,9 +890,113 @@ def plan_run(
         mode=mode,
         environment=environment,
         records=records,
+        record_exists=exists,
         decided=decided,
         to_run=tuple(to_run),
     )
+
+
+def _read_record(path: Path) -> dict[LedgerKey, TaskResult]:
+    """Read a run's ledger, explaining what to do if it is broken.
+
+    Args:
+        path: The ledger.
+
+    Returns:
+        Its records; empty if it does not exist.
+
+    Raises:
+        SetupError: If it cannot be read.
+    """
+    try:
+        return read_ledger(path)
+    except LedgerError as exc:
+        raise SetupError(
+            f"{exc} This file is the record of earlier runs, so it is "
+            "never overwritten: fix it, or move it away to start a new "
+            "record (or choose another --out)."
+        ) from exc
+
+
+def _check_services(
+    path: Path, records: Mapping[LedgerKey, TaskResult]
+) -> None:
+    """Refuse a record that has submissions of unknown service.
+
+    Without the service such a line could never stop a re-submission,
+    so the run must not go ahead until it is fixed.
+
+    Args:
+        path: The ledger, for the message.
+        records: Its records.
+
+    Raises:
+        SetupError: Naming every such line.
+    """
+    unknown = [
+        record
+        for record in records.values()
+        if record.environment is None and is_submitted(record)
+    ]
+    if unknown:
+        lines = "".join(
+            f"  - {record.alias!r}{_as(record)}\n" for record in unknown
+        )
+        raise SetupError(
+            f"{path} records submissions without saying to which "
+            f"service (the environment column is empty):\n{lines}Fill "
+            "in `test` or `production` for these lines, or move the "
+            "file away to start a new record."
+        )
+
+
+def _check_siblings(prepared: Prepared, environment: Environment) -> None:
+    """Refuse to start a new record when another folder has one.
+
+    Looks at the output folders next to this one (for example the
+    record of the same sheet under its old name).
+
+    Args:
+        prepared: The checked sheet.
+        environment: The submission service.
+
+    Raises:
+        SetupError: If a sibling folder records submissions to this
+            service of rows with names in this sheet.
+    """
+    root = prepared.layout.root
+    names = {row.name for row in prepared.rows if row.name is not None}
+    try:
+        siblings = sorted(p for p in root.parent.iterdir() if p != root)
+    except OSError:
+        return
+    for sibling in siblings:
+        ledger = sibling / RESULTS_NAME
+        if not ledger.is_file():
+            continue
+        try:
+            records = read_ledger(ledger)
+        except LedgerError:
+            continue
+        found = sorted(
+            record.alias
+            for record in records.values()
+            if record.environment is environment
+            and is_submitted(record)
+            and record.alias in names
+        )
+        if found:
+            shown = ", ".join(repr(name) for name in found[:5])
+            if len(found) > 5:
+                shown += f" and {len(found) - 5} more"
+            raise SetupError(
+                f"{sibling} records submissions to ENA "
+                f"{environment.value.upper()} of rows in this sheet "
+                f"({shown}), but {root} has no record yet. To continue "
+                f"that record, pass --out {sibling}. To start a new "
+                "record anyway (which may submit the same data again), "
+                "pass --new-record."
+            )
 
 
 def _as(record: TaskResult) -> str:
@@ -842,6 +1082,7 @@ def execute(
     on_start: Callable[[WebinCliTask], None] | None = None,
     on_result: Callable[[TaskResult], None] | None = None,
     on_warning: Callable[[str], None] | None = None,
+    on_abort: Callable[[RunOutcome], None] | None = None,
 ) -> RunOutcome:
     """Run the planned rows, then update the ledger and write the report.
 
@@ -870,6 +1111,9 @@ def execute(
         on_result: Called with each row's final result.
         on_warning: Called (once) if the ledger cannot be updated
             during the run.
+        on_abort: Called with what was written (and any write errors)
+            when the run stops on an exception, just before it is
+            re-raised.
 
     Returns:
         The results and where they were written. Check
@@ -877,22 +1121,33 @@ def execute(
 
     Raises:
         ValueError: If ``settings`` is missing or for another service.
-        SetupError: If the credentials cannot be passed on, the
-            previous results cannot be copied to history, or the ledger
-            cannot be written before the first row starts; nothing has
-            been sent then.
+        SetupError: If the credentials cannot be passed on or belong to
+            another account than the record, the previous results
+            cannot be copied to history, or the ledger cannot be
+            written before the first row starts; nothing has been sent
+            then.
     """
     if plan.to_run and settings is None:
         raise ValueError("settings are required when rows are to be run.")
+    account = None
     if settings is not None:
         if settings.environment != plan.environment:
             raise ValueError("settings are for a different service.")
         check_credentials(settings.credentials)
+        account = settings.credentials.username
+        check_account(plan, account)
     layout = plan.prepared.layout
     started = datetime.now().astimezone()
     clock = time.monotonic()
     archived = archive_previous(layout, started)
-    known: dict[int, TaskResult] = dict(plan.decided)
+    known: dict[int, TaskResult] = {
+        number: (
+            dataclasses.replace(result, account=account)
+            if result.status is Status.PREFLIGHT_FAILED
+            else result
+        )
+        for number, result in plan.decided.items()
+    }
     rows = {row.number: row for row in plan.prepared.rows}
     numbers = {row.name: row.number for row in plan.to_run}
     warned: list[str] = []
@@ -902,9 +1157,18 @@ def execute(
         return [known[number] for number in rows if number in known]
 
     def save() -> None:
-        """Merge this run's results into the record and write it."""
-        merged = merge_results(plan.records, snapshot())
-        write_ledger(layout.results, merged.values())
+        """Merge this run's results into the record and write it.
+
+        Results of rows that could not be parsed describe a position in
+        the sheet, not an object, so they are only reported, never
+        recorded; old such lines are dropped.
+        """
+        named = [r for r in snapshot() if rows[r.row].name is not None]
+        merged = merge_results(plan.records, named)
+        write_ledger(
+            layout.results,
+            [r for r in merged.values() if not _is_position(r)],
+        )
 
     def record(result: TaskResult) -> TaskResult:
         """Stamp a result with service, row and fingerprint."""
@@ -913,6 +1177,7 @@ def execute(
             result,
             environment=plan.environment,
             row=number,
+            account=result.account or account,
             fingerprint=rows[number].fingerprint,
         )
         known[number] = stamped
@@ -983,12 +1248,58 @@ def execute(
     except BaseException:
         for row in plan.to_run:
             known.setdefault(row.number, _stopped(row, plan.environment))
-        _shielded(lambda: finish(time.monotonic() - clock, True))
+        outcome = _shielded(lambda: finish(time.monotonic() - clock, True))
+        if on_abort is not None:
+            on_abort(outcome)
         raise
     for result in run.results:
         if result.row not in known:
             record(result)
     return _shielded(lambda: finish(run.wall_time, run.interrupted))
+
+
+def check_account(plan: RunPlan, account: str) -> None:
+    """Refuse to add to a record kept for another Webin account.
+
+    Args:
+        plan: The run plan, with the record for its service.
+        account: The Webin user name in use.
+
+    Raises:
+        SetupError: If the record has lines for this service made with
+            another account. Lines without an account (older files) are
+            accepted.
+    """
+    others = sorted(
+        {
+            record.account
+            for record in plan.records.values()
+            if record.environment is plan.environment
+            and record.account is not None
+            and record.account != account
+        }
+    )
+    if others:
+        raise SetupError(
+            f"The record in {plan.prepared.layout.root} for ENA "
+            f"{plan.environment.value.upper()} belongs to Webin account "
+            f"{', '.join(others)}, but you are using {account}. Use that "
+            "account, or another --out for this one."
+        )
+
+
+def _is_position(result: TaskResult) -> bool:
+    """Whether a result names a sheet position, not an object.
+
+    Args:
+        result: Any result.
+
+    Returns:
+        True for ``PREFLIGHT_FAILED`` results named ``row <n>``.
+    """
+    return result.status is Status.PREFLIGHT_FAILED and bool(
+        _ROW_ALIAS_RE.fullmatch(result.alias)
+    )
 
 
 def _attempt(action: Callable[[], None]) -> str | None:

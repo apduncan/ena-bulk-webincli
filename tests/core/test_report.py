@@ -363,3 +363,33 @@ def test_render_report_quotes_warnings_prominently():
         head
     )
     assert "look \\<here>" in head
+
+
+def test_render_report_next_steps_lead_with_unknown_outcomes():
+    """Rows of unknown outcome are dealt with before running again."""
+    results = [
+        _r("a", Status.FAILED, row=2, errors=["?"], warnings=["unknown"]),
+        _r("b", Status.FAILED, row=3, errors=["bad"]),
+    ]
+    steps = render_report(_info(), results).split("## What to do next")[1]
+    assert steps.index("**First** check the rows marked **Attention**") < (
+        steps.index("run the same command again")
+    )
+
+
+def test_render_report_next_steps_for_warnings_on_success():
+    """A skipped-but-changed row is pointed at, after a clean run too."""
+    results = [
+        _r(
+            "a",
+            Status.SKIPPED,
+            row=2,
+            original_status=Status.SUBMITTED,
+            environment=Environment.TEST,
+            warnings=["changed since"],
+        )
+    ]
+    steps = render_report(_info(), results).split("## What to do next")[1]
+    lines = [line for line in steps.splitlines() if line.startswith("- ")]
+    assert lines[0] == "- Read the **Attention** notes at the top first."
+    assert len(lines) >= 2

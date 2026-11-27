@@ -34,6 +34,7 @@ def _values(**overrides: str) -> dict[str, str]:
         "status": "SUBMITTED",
         "original_status": "",
         "environment": "test",
+        "account": "",
         "fingerprint": "",
         "accessions": "run=ERR1",
         "error": "",
@@ -77,6 +78,7 @@ def test_write_ledger_columns_and_formatting(tmp_path):
         "",
         "test",
         "",
+        "",
         "experiment=ERX1;run=ERR1",
         "bad thing here | second",
         "note",
@@ -98,6 +100,7 @@ def test_write_ledger_round_trip(tmp_path):
             duration=2.5,
             row=2,
             fingerprint="abc123",
+            account="Webin-1",
         ),
         _result(
             "b",
@@ -236,7 +239,7 @@ def _line(**overrides: str) -> str:
         ("", "empty"),
         ("\n\n", "empty"),
         ("object_type\talias\n", "missing column"),
-        (_header() + "reads\ts1\n", "line 2: expected 13"),
+        (_header() + "reads\ts1\n", "line 2: expected 14"),
         (_header() + _line(environment="dev"), "invalid environment"),
         (_header() + _line(original_status="X"), "invalid original_status"),
         (_header() + _line(status="DONE"), "unknown status 'DONE'"),
@@ -286,7 +289,8 @@ def test_read_ledger_old_format_without_new_columns(tmp_path):
     old = [
         c
         for c in COLUMNS
-        if c not in ("environment", "original_status", "fingerprint")
+        if c
+        not in ("environment", "original_status", "fingerprint", "account")
     ]
     values = _values(status="SKIPPED")
     path = tmp_path / "r.tsv"
@@ -298,6 +302,7 @@ def test_read_ledger_old_format_without_new_columns(tmp_path):
     assert result.environment is None
     assert result.original_status is None
     assert result.fingerprint is None
+    assert result.account is None
     assert is_done(result, Mode.VALIDATE, TEST) is False
 
 
@@ -510,3 +515,41 @@ def test_carry_forward_rejects_skip_without_original_status():
     """A SKIPPED result of unknown origin cannot be carried forward."""
     with pytest.raises(ValueError, match="Cannot carry forward"):
         carry_forward(_result(status=Status.SKIPPED))
+
+
+def test_read_ledger_strips_alias_and_account(tmp_path):
+    """Whitespace around alias and account cells is ignored."""
+    path = tmp_path / "r.tsv"
+    path.write_text(
+        _header() + _line(alias="  s1 ", account=" Webin-1 "),
+        encoding="utf-8",
+    )
+    [(key, result)] = read_ledger(path).items()
+    assert key == ("reads", "s1", TEST)
+    assert result.account == "Webin-1"
+
+
+def test_read_ledger_conflicting_submissions_refused(tmp_path):
+    """Two submissions of one object with different accessions fail."""
+    path = tmp_path / "r.tsv"
+    write_ledger(
+        path,
+        [
+            _result(accessions={"run": "ERR1"}),
+            _result(accessions={"run": "ERR2"}),
+        ],
+    )
+    with pytest.raises(LedgerError, match="line 3.*submitted twice"):
+        read_ledger(path)
+
+
+def test_read_ledger_repeated_identical_submission_is_fine(tmp_path):
+    """The same submission written twice reads back once."""
+    path = tmp_path / "r.tsv"
+    write_ledger(path, [_result(accessions={"run": "ERR1"})] * 2)
+    assert len(read_ledger(path)) == 1
+
+
+def test_carry_forward_keeps_account():
+    """The account of the earlier outcome is carried forward."""
+    assert carry_forward(_result(account="Webin-9")).account == "Webin-9"

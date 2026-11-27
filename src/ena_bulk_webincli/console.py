@@ -53,7 +53,6 @@ from ena_bulk_webincli.reads.workflow import (
     Prepared,
     RunOutcome,
     RunPlan,
-    format_bytes,
 )
 from ena_bulk_webincli.synth import SynthResult, SynthSample
 
@@ -454,10 +453,10 @@ class Ui:
             prepared: The checked sheet.
         """
         table = Table(title=_plain(f"Local checks of {prepared.sheet.name}"))
-        table.add_column("Row", justify="right")
-        table.add_column("Name")
-        table.add_column("Files")
-        table.add_column("Result")
+        table.add_column("Row", justify="right", overflow="fold")
+        table.add_column("Name", overflow="fold")
+        table.add_column("Files", overflow="fold")
+        table.add_column("Result", overflow="fold")
         for row in prepared.rows:
             result = (
                 Text("OK", style="green")
@@ -553,7 +552,15 @@ class Ui:
         )
         details.add_row("Sheet", _plain(plan.prepared.sheet))
         details.add_row("Data", _plain(plan.prepared.data_dir))
-        details.add_row("Output", _plain(plan.prepared.layout.root))
+        root = plan.prepared.layout.root
+        if plan.record_exists:
+            record = (
+                f"Continuing the record in {root}: "
+                f"{plan.submitted_before} rows already submitted to {service}"
+            )
+        else:
+            record = f"Starting a new record in {root}"
+        details.add_row("Record", _plain(record))
         breakdown = [f"{len(plan.to_run)} to run"]
         for status, label in (
             (Status.SKIPPED, "already done"),
@@ -619,8 +626,8 @@ class Ui:
                 soft_wrap=True,
             )
         counts = Table(show_header=True, box=None, padding=(0, 2))
-        counts.add_column("Outcome")
-        counts.add_column("Rows", justify="right")
+        counts.add_column("Outcome", overflow="fold")
+        counts.add_column("Rows", justify="right", overflow="fold")
         for status, label in LABELS.items():
             if summary.counts[status]:
                 counts.add_row(
@@ -765,16 +772,16 @@ class Ui:
             placeholders: Whether the sheet has placeholder accessions.
         """
         table = Table(title="Synthetic reads")
-        table.add_column("Sample")
-        table.add_column("Files")
-        table.add_column("Reads", justify="right")
-        table.add_column("Size", justify="right")
+        table.add_column("Sample", overflow="fold")
+        table.add_column("Files", overflow="fold")
+        table.add_column("Reads", justify="right", overflow="fold")
+        table.add_column("Size", justify="right", overflow="fold")
         for sample in result.samples:
             table.add_row(
                 _plain(sample.name),
                 Text("\n".join(clean(path.name) for path in sample.files)),
                 f"{sample.reads:,}",
-                "\n".join(format_bytes(size) for size in sample.bytes),
+                "\n".join(_megabytes(size) for size in sample.bytes),
             )
         self.out.print(table)
         self.out.print(_plain(f"Sheet: {result.sheet}"), soft_wrap=True)
@@ -839,26 +846,65 @@ class _Advance:
 
 
 def _hint(outcome: RunOutcome) -> str | None:
-    """Suggest the next command after a run.
+    """Suggest what to do next after a run.
+
+    Rows with warnings come first: where ENA's state is unknown, running
+    the command again could submit a row twice, so the user is sent to
+    the Webin portal before anything else.
 
     Args:
         outcome: What the run did.
 
     Returns:
-        One sentence, or None when there is nothing to add.
+        One or two sentences, or None when there is nothing to add.
     """
-    statuses = {result.status for result in outcome.results}
+    results = outcome.results
+    statuses = {result.status for result in results}
+    unknown = any(r.warnings and not r.status.ok for r in results)
+    parts: list[str] = []
+    if unknown:
+        parts.append(
+            "First check the rows under 'Needs your attention' in the "
+            "Webin portal: their outcome at ENA is unknown, and running "
+            "the command again before that could submit them twice."
+        )
+    elif any(r.warnings for r in results):
+        parts.append("Read the rows under 'Needs your attention' first.")
     if outcome.info.interrupted or Status.CANCELLED in statuses:
-        return (
-            "Run the same command again to carry on: rows already done "
-            "are skipped."
+        parts.append(
+            "Then run the same command again to carry on: rows already "
+            "done are skipped."
+            if unknown
+            else "Run the same command again to carry on: rows already "
+            "done are skipped."
         )
-    if Status.FAILED in statuses or Status.PREFLIGHT_FAILED in statuses:
-        return (
-            "Fix the rows above, then run the same command again: rows "
+    elif unknown and not any(
+        not r.status.ok and not r.warnings for r in results
+    ):
+        pass
+    elif Status.FAILED in statuses or Status.PREFLIGHT_FAILED in statuses:
+        parts.append(
+            "Then fix the other rows and run the same command again: rows "
             "already done are skipped."
+            if unknown
+            else "Fix the rows above, then run the same command again: "
+            "rows already done are skipped."
         )
-    return None
+    return " ".join(parts) or None
+
+
+def _megabytes(size: int) -> str:
+    """Format a file size in decimal units, as ``--size-mb`` is.
+
+    Args:
+        size: Bytes.
+
+    Returns:
+        E.g. ``"90.0 MB"`` or ``"12.3 kB"`` (1 MB = 1,000,000 bytes).
+    """
+    if size >= 1_000_000:
+        return f"{size / 1_000_000:.1f} MB"
+    return f"{size / 1000:.1f} kB"
 
 
 def _timing(outcome: RunOutcome) -> str:

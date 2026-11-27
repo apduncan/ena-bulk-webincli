@@ -1,5 +1,8 @@
+import contextlib
+import errno
 import functools
 import getpass
+import gzip
 import hashlib
 import io
 import os
@@ -473,7 +476,10 @@ def test_cli_interrupt_writes_reports_and_exits_130(
     }
     assert "interrupted" in (out / "report.md").read_text()
     assert "interrupted by Ctrl-C" in result.stdout
-    assert "Run the same command again to carry on" in result.stdout
+    # cancelled submits leave ENA's state unknown: check those first
+    assert result.stdout.index("Webin portal") < result.stdout.index(
+        "Then run the same command again to carry on"
+    )
 
 
 def test_cli_sigterm_exits_143(runner, env, tmp_path, monkeypatch):
@@ -655,6 +661,8 @@ def test_cli_synth_writes_files_and_warns_about_placeholders(
     result = run(runner, *args)
     assert result.exit_code == 0, result.output
     assert "synth_001" in result.stdout
+    assert " kB" in result.stdout
+    assert "KiB" not in result.stdout
     assert str(out / "reads.tsv") in result.stdout
     assert "placeholder" in result.stderr
     assert "only works with" in result.stderr
@@ -885,6 +893,10 @@ def touch_later(path):
     os.utime(path, ns=(info.st_atime_ns, info.st_mtime_ns + 10**9))
 
 
+def rewrite_data(path, text="@x\nACGTACGT\n+\nIIIIIIII\n"):
+    path.write_bytes(gzip.compress(text.encode(), mtime=0))
+
+
 def test_cli_edited_rows(runner, env, tmp_path):
     """(v) Edited validated rows are validated again; submitted are not."""
     sheet = make_sheet(tmp_path, ["val", "sub", "same"])
@@ -893,6 +905,10 @@ def test_cli_edited_rows(runner, env, tmp_path):
     assert run(runner, "validate", sheet, "--test", "-o", out).exit_code == 0
     assert len(runs(env)) == 3
     touch_later(tmp_path / "val_1.fastq.gz")
+    touched = run(runner, "validate", sheet, "--test", "-o", out)
+    assert touched.exit_code == 0
+    assert len(runs(env)) == 3
+    rewrite_data(tmp_path / "val_1.fastq.gz")
     result = run(runner, "validate", sheet, "--test", "-o", out)
     assert result.exit_code == 0
     assert [c["name"] for c in runs(env)[3:]] == ["val"]
@@ -906,10 +922,18 @@ def test_cli_edited_rows(runner, env, tmp_path):
         == 0
     )
     touch_later(tmp_path / "s" / "sub_2.fastq.gz")
+    quiet = run(runner, "submit", sub_sheet, "--test", "-o", sub_out)
+    assert quiet.exit_code == 0
+    assert "attention" not in quiet.output.lower()
+    rewrite_data(tmp_path / "s" / "sub_2.fastq.gz")
     flagged = run(runner, "submit", sub_sheet, "--test", "-o", sub_out)
     assert flagged.exit_code == 0, flagged.output
     assert len(runs(env)) == 8
     assert "Needs your attention (1)" in flagged.stdout
+    assert "a data file differs" in flagged.stdout
+    assert "Read the rows under 'Needs your attention' first." in (
+        flagged.stdout
+    )
     assert "NOT sent again" in flagged.stdout
     assert "NOT sent again" in flagged.stderr
     report = (sub_out / "report.md").read_text()
@@ -928,10 +952,7 @@ def test_cli_unparsable_row_sharing_a_submitted_name(runner, env, tmp_path):
     make_sheet(tmp_path, ["a"], rows=[{"experiment_name": "a"}])
     result = run(runner, "submit", sheet, "--test", "-o", out)
     assert result.exit_code == 1
-    assert ledger_statuses(out) == {
-        "a": Status.SUBMITTED,
-        "row 3": Status.PREFLIGHT_FAILED,
-    }
+    assert ledger_statuses(out) == {"a": Status.SUBMITTED}
     assert ledger_record(out, "a").accessions["run"] == "ERR0000001"
     report = (out / "report.md").read_text()
     assert "`row 3` (sheet row 3)" in report
@@ -1113,16 +1134,28 @@ def test_cli_escape_sequences_from_webin_cli_are_neutralised(
     assert "bad" in result.stdout
 
 
-def test_cli_only_the_first_signal_interrupts():
-    """A second signal during the clean-up is noted, not raised."""
+def test_cli_termination_signals_go_to_the_sigint_handler():
+    """SIGTERM/SIGHUP reach whatever handles Ctrl-C; SIGINT is untouched."""
+    before = signal.getsignal(signal.SIGTERM)
     with cli.interrupt_on_termination() as log:
+        assert signal.getsignal(signal.SIGINT) is signal.default_int_handler
         with pytest.raises(KeyboardInterrupt):
-            signal.raise_signal(signal.SIGINT)
-        signal.raise_signal(signal.SIGINT)
-        signal.raise_signal(signal.SIGTERM)
-    assert log.received == signal.SIGINT
-    assert log.exit() == (130, "Ctrl-C")
-    assert signal.getsignal(signal.SIGINT) is signal.default_int_handler
+            signal.raise_signal(signal.SIGTERM)
+        assert log.received == signal.SIGTERM
+        seen = []
+        old = signal.signal(signal.SIGINT, lambda *args: seen.append(args[0]))
+        try:
+            signal.raise_signal(signal.SIGHUP)
+            signal.raise_signal(signal.SIGTERM)
+            signal.signal(signal.SIGINT, signal.SIG_IGN)
+            with pytest.raises(KeyboardInterrupt):
+                signal.raise_signal(signal.SIGHUP)
+        finally:
+            signal.signal(signal.SIGINT, old)
+        assert seen == [signal.SIGINT, signal.SIGINT]
+    assert log.received == signal.SIGTERM
+    assert log.exit() == (143, "SIGTERM")
+    assert signal.getsignal(signal.SIGTERM) is before
 
 
 def test_cli_help_is_simple(runner):
@@ -1135,7 +1168,9 @@ def test_cli_help_is_simple(runner):
         assert gone not in submit
     assert submit.index("--jobs") < submit.index("Advanced")
     assert submit.index("Advanced") < submit.index("--java-mem")
-    assert "new --out" in submit
+    assert "same --out" in submit
+    assert "nothing here stops a second submission" in submit
+    assert submit.index("Advanced") < submit.index("--new-record")
     validate = run(runner, "validate", "--help").stdout
     assert "--rerun" in validate
     assert "--resume" not in validate
@@ -1152,3 +1187,231 @@ def test_cli_history_note_comes_before_rows(runner, env, tmp_path):
     assert err.index("copied to") < err.index("SKIPPED")
     assert err.index("SKIPPED") < err.index("PREFLIGHT_FAILED")
     assert "unless --test" not in err
+
+
+# ---------------------------------------------------------------------------
+# Edges of the record
+# ---------------------------------------------------------------------------
+
+
+def test_cli_header_says_new_or_continued_record(runner, env, tmp_path):
+    """The header says whether a record is started or continued."""
+    sheet = make_sheet(tmp_path, ["a"])
+    out = tmp_path / "out"
+    first = run(runner, "submit", sheet, "--test", "-o", out)
+    assert f"Starting a new record in {out}" in first.stderr.replace(
+        "\n          ", ""
+    )
+    make_sheet(tmp_path, ["a", "b"])
+    second = run(runner, "submit", sheet, "--test", "-o", out)
+    assert "Continuing the record in" in second.stderr
+    assert "1 rows already submitted to ENA TEST" in second.stderr
+
+
+def test_cli_renamed_sheet_does_not_silently_start_a_new_record(
+    runner, env, tmp_path
+):
+    """A renamed sheet is stopped from re-submitting; --new-record goes."""
+    sheet = make_sheet(tmp_path, ["a", "b"])
+    assert run(runner, "submit", sheet, "--test").exit_code == 0
+    renamed = sheet.rename(tmp_path / "renamed.tsv")
+    result = run(runner, "submit", renamed, "--test")
+    assert result.exit_code == 2
+    old = (tmp_path / "webin-runs" / "reads").resolve()
+    assert f"--out {old}" in result.stderr.replace("\n", " ")
+    assert "--new-record" in result.stderr
+    assert len(runs(env)) == 2
+    resumed = run(runner, "submit", renamed, "--test", "--out", old)
+    assert resumed.exit_code == 0
+    assert len(runs(env)) == 2
+    validate = run(runner, "validate", renamed, "--test")
+    assert validate.exit_code == 0
+    forced = run(runner, "submit", renamed, "--test", "--new-record")
+    assert forced.exit_code == 0, forced.output
+    assert len(runs(env)) == 6
+
+
+def test_cli_refuses_another_account(runner, env, tmp_path, monkeypatch):
+    """A record kept for one Webin account is not mixed with another."""
+    sheet = make_sheet(tmp_path, ["a"])
+    out = tmp_path / "out"
+    assert run(runner, "submit", sheet, "--test", "-o", out).exit_code == 0
+    make_sheet(tmp_path, ["a", "b"])
+    monkeypatch.setenv("WEBIN_USERNAME", "Webin-99999")
+    result = run(runner, "submit", sheet, "--test", "-o", out)
+    assert result.exit_code == 2
+    assert "belongs to Webin account Webin-00000" in result.stderr
+    assert "Webin-99999" in result.stderr
+    assert len(runs(env)) == 1
+    other_service = run(runner, "submit", sheet, "--production", "-o", out)
+    assert other_service.exit_code == 0, other_service.output
+
+
+def test_cli_refuses_submission_line_without_service(runner, env, tmp_path):
+    """A hand-edited submitted line without a service stops the run."""
+    sheet = make_sheet(tmp_path, ["a"])
+    out = tmp_path / "out"
+    assert run(runner, "submit", sheet, "--test", "-o", out).exit_code == 0
+    ledger = out / "results.tsv"
+    lines = ledger.read_text().splitlines()
+    column = lines[0].split("\t").index("environment")
+    cells = lines[1].split("\t")
+    cells[column] = ""
+    ledger.write_text("\n".join([lines[0], "\t".join(cells)]) + "\n")
+    for command in (["submit", "--test"], ["validate"]):
+        result = run(runner, command[0], sheet, *command[1:], "-o", out)
+        assert result.exit_code == 2
+        assert "without saying to which service" in result.stderr
+    assert len(runs(env)) == 1
+
+
+def test_cli_warns_when_locking_is_unsupported(
+    runner, env, tmp_path, monkeypatch
+):
+    """Without file locking the run goes ahead with one warning."""
+
+    def unsupported(fd, operation):
+        raise OSError(errno.ENOLCK, "No locks available")
+
+    monkeypatch.setattr(workflow.fcntl, "flock", unsupported)
+    sheet = make_sheet(tmp_path, ["a"])
+    result = run(runner, "submit", sheet, "--test", "-o", tmp_path / "out")
+    assert result.exit_code == 0, result.output
+    assert result.stderr.count("does not support locking") == 1
+    assert runs(env)[0]["argv"]
+    check = run(runner, "check", sheet, "-o", tmp_path / "out")
+    assert "does not support locking" in check.stderr
+
+
+def tool_process(sheet, out, *extra):
+    return subprocess.Popen(
+        [
+            sys.executable,
+            "-c",
+            "from ena_bulk_webincli.cli import app; app()",
+            "submit",
+            str(sheet),
+            "--test",
+            "-o",
+            str(out),
+            *extra,
+        ],
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+
+
+def test_cli_leftover_webin_cli_keeps_the_lock(runner, env, tmp_path):
+    """After a hard kill, a still-running Webin-CLI blocks a new run."""
+    env.set_scenarios({"a": "hang"})
+    sheet = make_sheet(tmp_path, ["a"])
+    out = tmp_path / "out"
+    proc = tool_process(sheet, out)
+    fake_pid = None
+    try:
+        fake_pid = env.wait_started(out / "webin" / "test" / "a", timeout=30)
+        proc.kill()
+        proc.wait(timeout=30)
+        result = run(runner, "submit", sheet, "--test", "-o", out)
+        assert result.exit_code == 2
+        assert "left over from an interrupted run" in result.stderr
+    finally:
+        proc.kill()
+        if fake_pid is not None:
+            with contextlib.suppress(ProcessLookupError):
+                os.kill(fake_pid, signal.SIGKILL)
+    deadline = time.monotonic() + 30
+    while time.monotonic() < deadline:
+        try:
+            os.kill(fake_pid, 0)
+        except ProcessLookupError:
+            break
+        time.sleep(0.05)
+    env.set_scenarios({"a": "ok"})
+    after = run(runner, "submit", sheet, "--test", "-o", out)
+    assert after.exit_code == 0, after.output
+
+
+def test_cli_abort_still_prints_unsaved_accessions(
+    runner, env, tmp_path, monkeypatch
+):
+    """Exception plus unwritable ledger: accessions are printed first."""
+    real = workflow.write_ledger
+    writes = []
+
+    def flaky_disk(path, results):
+        writes.append(1)
+        if len(writes) == 1:
+            real(path, results)
+        else:
+            raise OSError("disk full")
+
+    def broken(self, result):
+        raise RuntimeError("display broke")
+
+    monkeypatch.setattr(workflow, "write_ledger", flaky_disk)
+    monkeypatch.setattr(console.RunDisplay, "finished", broken)
+    env.set_scenarios({"*": {"outcome": "ok", "accessions": {"run": "ERR77"}}})
+    sheet = make_sheet(tmp_path, ["a"])
+    result = runner.invoke(
+        cli.app, ["submit", str(sheet), "--test", "-o", str(tmp_path / "o")]
+    )
+    assert result.exit_code == 1
+    assert isinstance(result.exception, RuntimeError)
+    assert "row 2  a  run=ERR77" in result.stdout
+    assert "Could not write" in result.stderr
+
+
+def test_cli_sigterm_with_webin_cli_ignoring_it(
+    runner, env, tmp_path, monkeypatch
+):
+    """A Webin-CLI ignoring SIGTERM is killed; exit 143, ledger kept."""
+    monkeypatch.setattr(webin_cli, "_KILL_GRACE", 0.5)
+    env.set_scenarios({"stubborn": {"outcome": "hang", "ignore_term": True}})
+    original = console.RunDisplay.started
+    pids = []
+
+    def started(self, task):
+        original(self, task)
+        pids.append(env.wait_started(task.output_dir))
+        signal.raise_signal(signal.SIGTERM)
+
+    monkeypatch.setattr(console.RunDisplay, "started", started)
+    sheet = make_sheet(tmp_path, ["stubborn"])
+    out = tmp_path / "out"
+    begin = time.monotonic()
+    result = run(runner, "submit", sheet, "--test", "-o", out)
+    assert time.monotonic() - begin < 20
+    assert result.exit_code == 143
+    assert ledger_statuses(out) == {"stubborn": Status.CANCELLED}
+    with pytest.raises(ProcessLookupError):
+        os.kill(pids[0], 0)
+
+
+def test_cli_unknown_outcome_is_not_ok(runner, env, tmp_path):
+    """A submission without evidence exits 1 and points at the portal."""
+    env.set_scenarios(
+        {"*": {"outcome": "ok", "receipt": False, "stdout_accessions": False}}
+    )
+    sheet = make_sheet(tmp_path, ["a"])
+    result = run(runner, "submit", sheet, "--test", "-o", tmp_path / "out")
+    assert result.exit_code == 1
+    assert "Needs your attention" in result.stdout
+    assert "First check the rows under 'Needs your attention'" in (
+        result.stdout
+    )
+    assert "Fix the rows above" not in result.stdout
+
+
+def test_cli_changed_but_not_resent_exits_0(runner, env, tmp_path):
+    """A changed submitted row is flagged but is not an error."""
+    sheet = make_sheet(tmp_path, ["a"])
+    out = tmp_path / "out"
+    assert run(runner, "submit", sheet, "--test", "-o", out).exit_code == 0
+    make_sheet(tmp_path, ["a"], instrument="Illumina NovaSeq 6000")
+    result = run(runner, "submit", sheet, "--test", "-o", out)
+    assert result.exit_code == 0
+    assert "the sheet row differs" in result.stdout
+    assert len(runs(env)) == 1

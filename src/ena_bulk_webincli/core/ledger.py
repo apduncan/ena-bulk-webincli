@@ -35,6 +35,7 @@ COLUMNS: tuple[str, ...] = (
     "status",
     "original_status",
     "environment",
+    "account",
     "fingerprint",
     "accessions",
     "error",
@@ -46,7 +47,7 @@ COLUMNS: tuple[str, ...] = (
 """Ledger columns, in file order."""
 
 _OPTIONAL_COLUMNS: frozenset[str] = frozenset(
-    {"original_status", "environment", "fingerprint"}
+    {"original_status", "environment", "account", "fingerprint"}
 )
 """Columns that older ledgers lack; they read back as None."""
 
@@ -197,6 +198,7 @@ def carry_forward(previous: TaskResult) -> TaskResult:
         row=previous.row,
         environment=previous.environment,
         original_status=origin,
+        account=previous.account,
         fingerprint=previous.fingerprint,
     )
 
@@ -320,12 +322,40 @@ def read_ledger(path: Path) -> dict[LedgerKey, TaskResult]:
         key = ledger_key(result)
         earlier = results.get(key)
         if (
+            earlier is not None
+            and is_submitted(earlier)
+            and is_submitted(result)
+            and earlier.accessions != result.accessions
+        ):
+            raise LedgerError(
+                f"{path}, line {number}: {result.object_type} "
+                f"{result.alias!r} is recorded as submitted twice with "
+                f"different accessions ({_accession_text(earlier)} and "
+                f"{_accession_text(result)}). Check which is right in the "
+                "Webin portal and delete the other line."
+            )
+        if (
             earlier is None
             or not is_submitted(earlier)
             or is_submitted(result)
         ):
             results[key] = result
     return results
+
+
+def _accession_text(result: TaskResult) -> str:
+    """Describe a result's accessions for a message.
+
+    Args:
+        result: Any result.
+
+    Returns:
+        E.g. ``"run=ERR1, experiment=ERX1"``, or ``"none"``.
+    """
+    return (
+        ", ".join(f"{k}={v}" for k, v in sorted(result.accessions.items()))
+        or "none"
+    )
 
 
 def atomic_write_text(path: Path, text: str) -> None:
@@ -409,6 +439,7 @@ def _to_cells(result: TaskResult) -> list[str]:
         result.status.value,
         "" if result.original_status is None else result.original_status,
         "" if result.environment is None else result.environment.value,
+        "" if result.account is None else _flatten(result.account),
         "" if result.fingerprint is None else _flatten(result.fingerprint),
         accessions,
         _join_messages(result.errors),
@@ -431,15 +462,17 @@ def _from_record(record: dict[str, str]) -> TaskResult:
     Raises:
         ValueError: If a cell does not hold a valid value.
     """
-    if not record["object_type"] or not record["alias"]:
+    object_type = record["object_type"].strip()
+    alias = record["alias"].strip()
+    if not object_type or not alias:
         raise ValueError("object_type and alias must not be empty.")
     try:
         status = Status(record["status"])
     except ValueError:
         raise ValueError(f"unknown status {record['status']!r}.") from None
     return TaskResult(
-        object_type=record["object_type"],
-        alias=record["alias"],
+        object_type=object_type,
+        alias=alias,
         status=status,
         original_status=_parse_enum(
             record.get("original_status", ""), "original_status", Status
@@ -447,7 +480,8 @@ def _from_record(record: dict[str, str]) -> TaskResult:
         environment=_parse_enum(
             record.get("environment", ""), "environment", Environment
         ),
-        fingerprint=record.get("fingerprint", "") or None,
+        account=record.get("account", "").strip() or None,
+        fingerprint=record.get("fingerprint", "").strip() or None,
         accessions=_parse_accessions(record["accessions"]),
         errors=_split_messages(record["error"]),
         notes=_split_messages(record["notes"]),
