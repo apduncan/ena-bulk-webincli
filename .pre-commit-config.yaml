@@ -1,0 +1,65 @@
+# Install the hooks (pre-commit and commit-msg) with:
+#   uv run pre-commit install
+# Run on everything with: uv run pre-commit run --all-files
+default_install_hook_types: [pre-commit, commit-msg]
+default_stages: [pre-commit]
+
+repos:
+  - repo: https://github.com/pre-commit/pre-commit-hooks
+    rev: v6.0.0
+    hooks:
+      # Sheets may end rows with empty (tab-separated) cells, so leave
+      # tabular files alone
+      - id: trailing-whitespace
+        exclude: \.(tsv|csv)$
+      - id: end-of-file-fixer
+        exclude: \.(tsv|csv)$
+      - id: check-yaml
+      - id: check-toml
+      # Keeps synthetic FASTQ and other test data out of the repository
+      - id: check-added-large-files
+        args: ["--maxkb=200"]
+
+  - repo: https://github.com/astral-sh/ruff-pre-commit
+    rev: v0.17.6
+    hooks:
+      - id: ruff-check
+        args: ["--fix"]
+      - id: ruff-format
+
+  - repo: https://github.com/astral-sh/uv-pre-commit
+    rev: 0.13.10
+    hooks:
+      # Keeps uv.lock in step with pyproject.toml
+      - id: uv-lock
+
+  # release-please builds the changelog and version from commit messages,
+  # so they must be Conventional Commits. Same types as pr-title.yml.
+  - repo: https://github.com/compilerla/conventional-pre-commit
+    rev: v4.5.0
+    hooks:
+      - id: conventional-pre-commit
+        stages: [commit-msg]
+        args:
+          - feat
+          - fix
+          - docs
+          - test
+          - refactor
+          - perf
+          - build
+          - ci
+          - chore
+          - revert
+
+  - repo: local
+    hooks:
+      # The short test suite (everything not marked slow). It runs only
+      # when Python code, tests or dependencies change, so commits that
+      # touch only docs or CI config are not held up. CI runs everything.
+      - id: pytest-short
+        name: pytest (short suite)
+        entry: uv run pytest -m "not slow" -x -q --no-cov
+        language: system
+        pass_filenames: false
+        files: ^(src/|tests/|pyproject\.toml$|uv\.lock$)
