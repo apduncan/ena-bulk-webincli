@@ -46,6 +46,8 @@ class TaskResult:
             object kind, e.g. ``{"experiment": "ERX1", "run": "ERR1"}``.
         errors: Human-readable error messages, most useful first. Never
             contains credentials.
+        notes: Informational messages worth showing to the user even
+            on success, e.g. messages from the submission service.
         log_path: File holding the full backend output, if any.
         duration: Wall-clock seconds spent on the task, summed over
             attempts.
@@ -60,6 +62,7 @@ class TaskResult:
     status: Status
     accessions: dict[str, str] = field(default_factory=dict)
     errors: list[str] = field(default_factory=list)
+    notes: list[str] = field(default_factory=list)
     log_path: Path | None = None
     duration: float = 0.0
     attempts: int = 1
