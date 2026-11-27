@@ -55,7 +55,7 @@ Run it from the folder holding your sheet and read files:
 cd /path/to/my-project
 docker run --rm --user "$(id -u):$(id -g)" -v "$PWD:/data" \
     -e WEBIN_USERNAME -e WEBIN_PASSWORD \
-    ena-bulk-webincli validate reads.tsv --test
+    ena-bulk-webincli validate reads.tsv
 ```
 
 `--user` makes the output files yours; `-e NAME` passes the variable from
@@ -70,7 +70,7 @@ directory, so no extra options are needed. Once a release is published:
 
 ```bash
 apptainer pull docker://ghcr.io/apduncan/ena-bulk-webincli:latest
-apptainer run ena-bulk-webincli_latest.sif validate reads.tsv --test
+apptainer run ena-bulk-webincli_latest.sif validate reads.tsv
 ```
 
 Before the first release, build the Docker image as above on a machine with
@@ -88,11 +88,9 @@ Add `--bind /path/to/data` if your data is elsewhere.
 
 `validate` and `submit` log in with your Webin account, read from
 `WEBIN_USERNAME` (e.g. `Webin-12345`) and `WEBIN_PASSWORD`. If they are not
-set and you are at a terminal, you are asked for them. Batch jobs have no
-terminal, so set both.
-
-**Never type the password on the command line**: it ends up in your shell
-history. Set it without echo (bash or zsh):
+set and you are at a terminal, you are asked for them; batch jobs must set
+both. **Never type the password on the command line**: it ends up in your
+shell history. Set it without echo (bash or zsh):
 
 ```bash
 export WEBIN_USERNAME=Webin-12345
@@ -187,7 +185,7 @@ Everything goes to `webin-runs/<sheet name>/` next to the sheet (or
 
 ```text
 webin-runs/reads/
-├── results.tsv              record of every row on each service
+├── results.tsv              the record: every row on each service
 ├── report.md                report of the latest run
 ├── manifests/<name>.txt     the Webin-CLI manifest of each row
 ├── logs/<service>/<name>.log      full Webin-CLI output of each row
@@ -198,87 +196,99 @@ webin-runs/reads/
 `<service>` is `test` or `production`; `<name>` is the `experiment_name`
 made safe for file names. Only one run at a time may use a folder.
 
-While running, the tool prints a line per row and then a summary
-(shortened, from a second run after fixing one row):
+**The record lives in the output folder.** It is what stops a row being
+submitted twice. If you rename the sheet, the default folder changes too;
+`submit` notices a neighbouring folder that already records submissions of
+the same rows and refuses, telling you to pass `--out <that folder>`. With
+a new folder (or `--new-record`) this tool no longer knows what was
+submitted, and only ENA's own duplicate checks stand between you and a
+second submission of the same data.
+
+Each run starts by saying which record it uses ("Starting a new record in
+..." or "Continuing the record in ...: 4 rows already submitted to ENA
+TEST"), then prints a line per row and a summary. Shortened, from a second
+run after fixing one row:
 
 ```text
 SKIPPED           row   2  soil_1  experiment ERX1234561, run ERR1234561, submission ERA1234561
+  Attention: This row has changed since it was submitted to ENA TEST as ... (a data file differs) and was NOT sent again. ...
 SUBMITTED         row   8  soil_7  0.1s  experiment ERX1234565, run ERR1234565, submission ERA1234565
 FAILED            row   4  soil_3  0.4s  Invalid quality score in read soil_3.1 [line: 4]
 ─────────────────── ENA TEST submit: 5 of 7 rows submitted ───────────────────
-Took 0.4s with 4 jobs, about 1.5x faster than running one at a time.
+Took 0.4s with 4 jobs, about 1.3x faster than running one at a time.
 ```
 
-**report.md** says what happened, in plain language (excerpt):
+Failed rows and anything that *needs your attention* are repeated in boxes
+at the end. **report.md** says the same in plain language (excerpt):
 
 ```markdown
 # Submission to the ENA TEST service: 5 of 7 succeeded
 
-> **Attention: `soil_1` (sheet row 2).** This row has changed since it was submitted to ENA TEST as experiment ERX1234561, run ERR1234561, submission ERA1234561 and was NOT sent again. To deposit the changed data, give the row a new experiment_name.
-
-### Failed (2)
+> **Attention: `soil_1` (sheet row 2).** This row has changed since it was submitted to ENA TEST as experiment ERX1234561, run ERR1234561, submission ERA1234561 (a data file differs) and was NOT sent again. If you meant to deposit different data, give the row a new experiment_name; if not, nothing needs doing.
 
 #### `soil_3` (sheet row 4)
 
 - Invalid quality score in read soil_3.1 [line: 4]
 - Sequence length 0 in read soil_3.9 [line: 37]
-
-Full log: `/home/me/project/webin-runs/reads/logs/test/soil_3.log`
 ```
 
-**results.tsv** is the lasting record: one line per row per service (TEST
-and PRODUCTION side by side), kept across runs, opening in any spreadsheet
-program. A `SUBMITTED` line is never overwritten. Excerpt (some columns
-left out):
+**results.tsv** is the lasting record: one line per row per service, kept
+across runs, with the Webin account and the accessions. A `SUBMITTED` line
+is never overwritten. Excerpt (some columns left out):
 
 ```text
-alias   row  status     environment  accessions
-soil_1  2    SUBMITTED  test         experiment=ERX1234561;run=ERR1234561;submission=ERA1234561
-soil_3  4    FAILED     test
+alias   row  status     environment  account      accessions
+soil_1  2    SUBMITTED  test         Webin-00000  experiment=ERX1234561;run=ERR1234561;submission=ERA1234561
+soil_3  4    FAILED     test         Webin-00000
 ```
 
 Exit codes: `0` every row succeeded or was already done; `1` some row did
-not (or the results could not be saved); `2` usage or setup problem,
-nothing sent; `130`/`143`/`129` interrupted by Ctrl-C, SIGTERM or SIGHUP,
-after writing the reports.
+not, a submission's state is unknown, or the record could not be saved;
+`2` usage or setup problem, nothing sent; `130`/`143`/`129` interrupted by
+Ctrl-C, SIGTERM or SIGHUP, after writing the record.
 
 ## When things go wrong
 
-**Failed rows.** Read the messages in `report.md` (and the row's log), fix
-the sheet or the files, and run the same command again. Rows done on that
-service are shown as `SKIPPED` with their accessions; only the rest run.
-For `validate`, a validated row runs again if its sheet values or data
-files (size or modification time) have changed; `--rerun` validates all
-unsubmitted rows again. A TEST result never counts for PRODUCTION.
+**Failed rows.** Read `report.md` (and the row's log in
+`logs/<service>/`), fix the sheet or the files, and run the same command
+again. Rows done on that service are shown as `SKIPPED`; only the rest
+run. A validated row is validated again if its sheet values or the content
+of its data files changed (moving, copying or touching files does not
+count); `--rerun` validates all unsubmitted rows again. A TEST result never
+counts for PRODUCTION.
 
-**A submitted row is never sent again**, even if you change it; the report
-then shows an *Attention* note like the one above. To deposit changed data,
-give the row a new `experiment_name`. To start a completely fresh record
-(for example to repeat a TEST submission), use a new `--out` folder.
+**A submitted row is never sent again**, even if you change it; you get an
+*Attention* note like the one above saying what changed. If you meant to
+deposit different data, give the row a new `experiment_name`; if not,
+nothing needs doing.
 
-**"Nothing was sent: Webin-CLI says 'Nothing to submit...'"** Webin-CLI
-remembers what it submitted from each row's `webin/<service>/<name>/`
-folder and refuses to send it twice. The row is `FAILED`, but it was very
-likely submitted earlier without the tool recording it (for example after
-`results.tsv` was deleted, or the tool was killed at that moment). Find
-its accessions in `history/*/report.md` or the Webin portal (TEST:
+**"Submission state unknown for row N"** means a submit was stopped, or
+Webin-CLI finished without a receipt, so the tool cannot tell whether ENA
+received the row. Look for the row in the Webin portal (TEST:
 https://wwwdev.ebi.ac.uk/ena/submit/webin/, PRODUCTION:
-https://www.ebi.ac.uk/ena/submit/webin/). Do not try to force it again.
+https://www.ebi.ac.uk/ena/submit/webin/) before running `submit` again.
+If it is there, note its accessions and remove the row from the sheet.
 
-**"The outcome is unknown."** Webin-CLI finished without a receipt or
-accession, or the run was stopped while a row was being submitted. Check
-the row's log and look for the row in the Webin portal before submitting
-again. If it is there, note its accessions and remove the row from the
-sheet; if not, run the same command again.
+**"Nothing to submit".** Webin-CLI remembers what it submitted from each
+row's folder and refuses to send it twice. The tool then recovers the
+accessions from the earlier receipt and reports the row `SUBMITTED`, with
+a note that they were recovered rather than issued now. If no receipt is
+found the row is `FAILED`: look in `history/` and the Webin portal.
 
-**Interrupted runs.** Ctrl-C (or Slurm `scancel` and time limits, which
-send SIGTERM) stops the running Webin-CLI processes, marks unfinished rows
-`CANCELLED` and writes the reports. `results.tsv` is also updated after
-every finished row, so even a hard kill loses nothing already done. Run
-the same command again to carry on.
+**The run refuses to start** (exit code 2) and says why, for example: the
+folder is in use by another run or by Webin-CLI processes left over from a
+killed run (find them with `pgrep -af webin-cli`); the record belongs to a
+different Webin account; or `results.tsv` has a submitted line with no
+service, or two submitted lines for one row with different accessions (fix
+the file as the message says). On file systems without locking (some
+NFS or Lustre mounts) the tool only warns; make sure no two runs share the
+folder.
 
-**Where to look:** `report.md`, then `logs/<service>/<name>.log` (full
-Webin-CLI output), then Webin-CLI's own files in `webin/<service>/<name>/`.
+**Interrupted runs.** Ctrl-C, Slurm `scancel` or a time limit stops the
+running Webin-CLI processes, marks unfinished rows `CANCELLED` and writes
+the record. The record is also saved after every row, so even a hard kill
+loses nothing already done, though leftover Webin-CLI processes may hold
+the folder until they finish. Run the same command again to carry on.
 
 ## Running rows in parallel
 
@@ -287,13 +297,10 @@ reading and uploading files and waiting for ENA, so rows run in parallel:
 `--jobs N` (default 4) sets how many at once, and `--java-mem` (default
 `1g`) the memory limit of each.
 
-- Start with the default of 4. On a cluster node, 8 is a reasonable try.
-- Allow at least `--jobs` × `--java-mem` of memory, plus headroom; the tool
-  warns if this exceeds the machine's memory.
-- More than 16 rarely helps (ENA may throttle you); the tool warns.
-
-The maintainers have not measured how this scales against the real ENA
-service; these are starting points, not tested figures.
+Start with 4 (on a cluster node, try 8), allow at least `--jobs` ×
+`--java-mem` of memory plus headroom, and stay at or below 16 (ENA may
+throttle you); the tool warns otherwise. The maintainers have not measured
+scaling against the real ENA service, so these are starting points.
 
 On Slurm, set the credentials in your shell first; `sbatch` passes your
 environment to the job by default, so the password is never in a script.
@@ -320,8 +327,8 @@ grep -H "Wall time" runs/jobs-*/report.md
 ```
 
 Each run needs its own `--out` (in one folder the second run would skip
-everything). This writes about 2.9 GB. Compare the wall times. Never submit
-synthetic data to PRODUCTION.
+everything). This writes about 2.9 GB. Compare the wall times, and never
+submit synthetic data to PRODUCTION.
 
 ## Options
 
@@ -334,11 +341,10 @@ synthetic data to PRODUCTION.
 | `-o`, `--out DIR` | check, validate, submit | `webin-runs/<sheet name>` next to the sheet | Output folder |
 | `-j`, `--jobs N` | validate, submit | 4 | Rows run at the same time |
 
-Advanced options (`--java-mem`, `--center-name` for broker accounts,
-`--ascp` for Aspera uploads, `--jar`), the `synth` and `fetch-jar`
-options and the full list of sheet columns are in
-[docs/reference.md](docs/reference.md); `bulk-webincli COMMAND --help`
-shows them too.
+Advanced options (`--java-mem`, `--center-name`, `--ascp`, `--jar`,
+`--new-record`), `synth` and `fetch-jar`, all sheet columns and the record
+format are described in [docs/reference.md](docs/reference.md) and in
+`bulk-webincli COMMAND --help`.
 
 ## Migrating from `bulk_webincli.py`
 
@@ -354,12 +360,10 @@ shows them too.
 | `-c` (center name), `-a` (Aspera) | `--center-name`, `--ascp` |
 | `-w` (jar path) | `fetch-jar`, or `--jar` / `WEBIN_CLI_JAR` |
 
-Old spreadsheets keep working: the original column names, including
-`uploaded file 1` and `uploaded file 2`, are accepted. Unknown columns are
-now an error instead of being copied into the manifest. Outputs moved from
-`manifests/`, `submissions/` and `failed_validation.txt` in the `-d` folder
-to `webin-runs/<sheet name>/`, and manifests are named after
-`experiment_name`.
+Old spreadsheets keep working (unknown columns are now an error rather
+than copied into the manifest). Outputs moved from `manifests/`,
+`submissions/` and `failed_validation.txt` in the `-d` folder to
+`webin-runs/<sheet name>/`.
 
 ## Credits and licence
 

@@ -22,11 +22,14 @@ The tool submits data to a public archive with the user's password.
   and messages. Webin-CLI's files under `webin/` are not rewritten (there is
   no redaction pass over them), so the password must never reach Webin-CLI
   any other way. Tests grep for the dummy password; keep them.
-- **`SUBMITTED` only on fresh positive evidence** from this attempt: a
-  `receipt.xml` with `success="true"` (or accessions), or Webin-CLI's
-  accession / "completed successfully" lines. Exit code 0 alone is not
-  enough; anything ambiguous is `FAILED` with an "outcome is unknown"
-  message pointing at the log and the Webin portal.
+- **`SUBMITTED` only on positive evidence**: this attempt's `receipt.xml`
+  with `success="true"` (or accessions, even if Webin-CLI was then stopped
+  or failed), Webin-CLI's accession / "completed successfully" lines, or,
+  on "Nothing to submit", an earlier receipt for the same service, account
+  and alias recovered from `previous-attempts/` (reported with a warning).
+  Exit code 0 alone is not enough; anything ambiguous is `FAILED` or
+  `CANCELLED` with a "Submission state unknown" warning and a non-zero
+  exit code.
 - **Never lose or downgrade a submission record.** In `results.tsv` a
   `SUBMITTED` line is replaced only by a fresh `SUBMITTED` for the same
   object and service; a submitted row is never sent again; a TEST result
@@ -63,10 +66,17 @@ Domain terms:
   must-see messages, not stored.
 - **Ledger**: `results.tsv`, cumulative, one line per `(object_type, alias,
   environment)`; decides what is done; `SKIPPED` results are not written.
-- **Fingerprint**: hash of the manifest text and each data file's path,
-  size and mtime; a changed validated row is validated again, a changed
-  submitted row is not re-sent but warned about.
-- **Lock**: `flock` on `<out>/.lock`; one run (`check` too) per folder.
+- **Fingerprint**: `<manifest digest>:<data digest>`; data = each file's
+  size and first and last MiB (no paths, no mtimes, so moving or mounting
+  elsewhere is not a change). A changed validated row is validated again;
+  a changed submitted row is not re-sent but warned about.
+- **Record checks**: the ledger has an `account` column; a run refuses
+  (exit 2) on a submitted line without service, conflicting accessions
+  for one row, another account's record, or (for `submit`) a new record
+  while a sibling folder records the same names (`--new-record` overrides).
+- **Lock**: `flock` on `<out>/.lock` (one run, `check` too, per folder),
+  passed to the JVMs via `WebinCliSettings.pass_fds` so leftover Webin-CLI
+  processes keep it; where `flock` is unsupported, warn and carry on.
 - **"Nothing to submit"**: Webin-CLI's own `submit.json` refusing a
   repeat from its folder; reported as `FAILED`.
 
@@ -74,7 +84,7 @@ Domain terms:
 ```
 uv sync                                   # install env from uv.lock
 uv run pytest                             # all tests (sockets disabled)
-uv run pytest -m "not slow" -n auto       # short suite, parallel (~5 s)
+uv run pytest -m "not slow" -n auto       # short suite, parallel (~7 s)
 uv run pytest --cov                       # with coverage (CI floor in pyproject.toml)
 uv run ruff check --fix . && uv run ruff format .
 uv add <pkg> / uv add --group dev <pkg>   # dependencies (never edit uv.lock by hand)
@@ -99,7 +109,11 @@ Modules under `src/ena_bulk_webincli/`; tests mirror them under `tests/`.
   `execute`, output layout, history copies, fingerprints).
 - `backends/webin_cli.py`: pinned version and checksum, jar lookup and
   `fetch_jar`, Java check, argv, `WebinCliTask` (runs Webin-CLI in its own
-  process group, redacted log, cancel) and outcome parsing.
+  process group, redacted log, cancel with SIGTERM then SIGKILL) and
+  outcome parsing. Before each launch the previous attempt's receipt and
+  reports move to `<row folder>/previous-attempts/<seq>-<timestamp>/`
+  with a `receipt.bulk-webincli.json` sidecar (service, account, alias;
+  never the password), used to recover accessions on "Nothing to submit".
 - `synth.py`: synthetic amplicon FASTQ plus sheet.
 
 Pipeline: `cli` -> `workflow.lock_output` -> `prepare` -> `plan_run` ->
@@ -173,8 +187,9 @@ ruff (`pyproject.toml`) enforces `E`, `W`, `F`, `I`, `N`, `D` (Google),
   `CHANGELOG.md`; never edit them by hand.
 - **Bumping Webin-CLI** (one PR): `WEBIN_CLI_VERSION` and
   `WEBIN_CLI_SHA256` in `backends/webin_cli.py` **and** `ARG
-  WEBIN_CLI_VERSION` / `ARG WEBIN_CLI_SHA256` in `Dockerfile` (nothing
-  checks they agree). Then `VERSION` in `tests/fake_java.py`, tests that
+  WEBIN_CLI_VERSION` / `ARG WEBIN_CLI_SHA256` in `Dockerfile`;
+  `tests/test_pins.py` checks they agree (and the `.def` tag against the
+  package version). Then `VERSION` in `tests/fake_java.py`, tests that
   hard-code `11.0.0` (`grep -rn 11.0.0 tests`), and the "Webin-CLI facts"
   in the `backends/webin_cli.py` docstring, re-checked offline against the
   new jar's `-help`.

@@ -36,6 +36,7 @@ PRODUCTION service unless `--test` is given. `submit` needs exactly one of
 | `--center-name NAME` | | Advanced. Center name; for broker accounts only |
 | `--ascp` | off | Advanced. Upload with Aspera instead of FTP; `ascp` must be on `PATH` (not included in the container images) |
 | `--jar FILE` | | Advanced. Webin-CLI jar to use instead of the one from `fetch-jar` |
+| `--new-record` | off | Advanced, `submit` only. Start a new record in `--out` even though a folder next to it records submissions of rows with the same names |
 
 ### `fetch-jar`
 
@@ -56,7 +57,7 @@ refuses to overwrite existing files. Never submit these to PRODUCTION.
 | Option | Default | Meaning |
 |---|---|---|
 | `--samples N` | 8 | Number of samples (rows) |
-| `--size-mb MB` | 90.0 | Compressed size of each file, in MB |
+| `--size-mb MB` | 90.0 | Compressed size of each file, in MB (1 MB = 1,000,000 bytes) |
 | `--paired` / `--single` | paired | Paired or single-end reads |
 | `--read-length N` | 250 | Read length in bases |
 | `--study ACCESSION` | placeholder | Study accession on the ENA TEST service |
@@ -134,20 +135,47 @@ header, and row numbers are those a spreadsheet program shows.
 
 A row counts as done on a service when it was `SUBMITTED` there (for both
 commands), or, for `validate`, `VALIDATED` there and unchanged since
-(unless `--rerun`). A row is "changed" when its manifest, or the path,
-size or modification time of one of its data files, differs.
+(unless `--rerun`). A row is "changed" when its manifest text (all sheet
+values and file paths as written) differs, or when a data file's size or
+the content of its first or last MiB differs. Moving, copying, touching or
+mounting files elsewhere (e.g. in a container) is not a change. A changed
+submitted row is not sent again; the warning says whether the sheet row or
+a data file changed.
+
+A submit whose Webin-CLI was stopped or failed after ENA had accepted it
+(a receipt is present) is `SUBMITTED`. If Webin-CLI answers "Nothing to
+submit", the accessions are recovered from the earlier receipt in the
+row's folder and the row is `SUBMITTED` with a note saying so; without a
+receipt it is `FAILED`. A submit stopped with no receipt, or one that
+ended without a receipt or accession, is reported as "Submission state
+unknown" under *Needs your attention* and makes the exit code non-zero.
 
 ## results.tsv
 
 Tab-separated, one line per row per service, kept across runs. Columns:
 `object_type`, `alias` (the `experiment_name`), `row`, `status`,
-`original_status`, `environment` (`test` or `production`), `fingerprint`
-(detects changed rows), `accessions` (`kind=ACCESSION` pairs joined by
-`;`), `error` and `notes` (messages joined by ` | `), `log`, `duration_s`,
+`original_status`, `environment` (`test` or `production`), `account` (the
+Webin account), `fingerprint` (`<manifest digest>:<data digest>`, detects
+changed rows), `accessions` (`kind=ACCESSION` pairs joined by `;`),
+`error` and `notes` (messages joined by ` | `), `log`, `duration_s`,
 `attempts`. A `SUBMITTED` line is only ever replaced by a newer
-`SUBMITTED` line. Skipped rows do not change their line. If `results.tsv`
-cannot be written at the end of a run, the accessions are printed on the
-terminal instead and the exit code is 1.
+`SUBMITTED` line. Skipped rows do not change their line. Rows that could
+not be read at all (`row N`) are reported in `report.md` but not kept
+here. If `results.tsv` cannot be written at the end of a run, the
+accessions are printed on the terminal instead and the exit code is 1.
+
+The record belongs to its output folder. A run refuses to start (exit
+code 2) when:
+
+- `results.tsv` has a submitted line with an empty `environment`, or two
+  submitted lines for one row and service with different accessions;
+- the record for this service was made with a different Webin account;
+- `submit` would start a new record while a folder next to it (for
+  example the one of the same sheet under an older name) records
+  submissions of rows with the same names to the same service; pass
+  `--out <that folder>` to continue it, or `--new-record` to start afresh.
+  With a new record nothing in this tool prevents a second submission of
+  data already in ENA; only ENA's own checks do.
 
 ## Output folder
 
@@ -157,17 +185,23 @@ terminal instead and the exit code is 1.
 | `report.md` | Report of the latest run |
 | `manifests/<name>.txt` | Webin-CLI manifest of each row |
 | `logs/<service>/<name>.log` | Full Webin-CLI output of each row, with the command run (no password) |
-| `webin/<service>/<name>/` | Webin-CLI's output folder for the row: `webin-cli.report`, `submit.json` (what Webin-CLI has submitted from here) and `reads/<name>/validate/*.report`, `reads/<name>/submit/receipt.xml` |
+| `webin/<service>/<name>/` | Webin-CLI's output folder for the row: `webin-cli.report`, `submit.json` (what Webin-CLI has submitted from here), `reads/<name>/validate/*.report`, `reads/<name>/submit/receipt.xml`, and `previous-attempts/` with the receipts and reports of earlier attempts |
 | `history/<timestamp>/` | Copies of `results.tsv` and `report.md` taken before a run changed them |
-| `.lock` | Held while a run uses the folder; a second run exits with code 2 |
+| `.lock` | Held while a run (or `check`) uses the folder, and by its Webin-CLI processes. A second run exits with code 2; after a hard kill, leftover Webin-CLI processes (`pgrep -af webin-cli`) hold it until they finish. Where the file system cannot lock (some NFS or Lustre mounts) the tool warns and carries on |
 
 ## Exit codes
 
 | Code | Meaning |
 |---|---|
 | 0 | Every row succeeded or was already done |
-| 1 | At least one row did not succeed, or the results could not be saved |
-| 2 | Usage or setup problem (bad option, unreadable sheet, no Java or jar, no credentials, folder in use); nothing was sent |
+| 1 | At least one row did not succeed or has an unknown submission state, or the record could not be saved |
+| 2 | Usage or setup problem (bad option, unreadable sheet, no Java or jar, no credentials, folder in use, a record that cannot be trusted as described above); nothing was sent |
 | 130 | Interrupted by Ctrl-C, after writing the reports |
 | 143 | Stopped by SIGTERM (e.g. Slurm `scancel` or a time limit), after writing the reports |
 | 129 | Stopped by SIGHUP (e.g. the terminal closed), after writing the reports |
+
+On Ctrl-C, SIGTERM or SIGHUP the tool asks every running Webin-CLI to
+stop, kills any that has not stopped after a short grace period, and
+writes the record and report before exiting. Further signals during that
+shutdown do not cut it short: the stop request is sent again and the
+record is still written.

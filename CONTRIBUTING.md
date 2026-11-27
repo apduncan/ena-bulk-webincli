@@ -70,7 +70,7 @@ On each `git commit` the hooks:
   -n auto`, when the commit touches anything under `src/` or `tests/`,
   `pyproject.toml` or `uv.lock`. It runs every test not marked `slow`, in
   parallel with pytest-xdist, and stops at the first failure; it takes
-  about 5 seconds. Commits that touch only documentation or CI files skip
+  about 7 seconds. Commits that touch only documentation or CI files skip
   it.
 
 The `commit-msg` hook checks that the commit message follows Conventional
@@ -92,6 +92,11 @@ hooks; CI will still check the change.
   test choose an outcome per manifest name. Never call the real jar.
 - Network access is disabled for every test (`pytest-socket`); a test that
   tries to open a connection fails.
+- `tests/test_pins.py` checks that the Webin-CLI version and checksum in
+  `backends/webin_cli.py` match the `Dockerfile`, and that the image tag in
+  `ena-bulk-webincli.def` matches the package version.
+- The whole suite (over 900 tests) takes about 30 seconds run serially and
+  well under 10 with `-n auto`.
 - Mark tests that take more than a couple of seconds
   `@pytest.mark.slow`. They are skipped by the pre-commit hook and run in
   CI. `slow` is the only marker; unknown markers are an error.
