@@ -7,7 +7,7 @@ import pytest
 from ena_bulk_webincli.reads.model import FileKind, ReadFile, ReadRow
 from ena_bulk_webincli.reads.preflight import check_rows, resolve_file
 
-GZ = gzip.compress(b"@r1\nACGT\n+\nIIII\n")
+GZ = gzip.compress(b"@r1\nACGT\n+\nIIII\n", mtime=0)
 CONTENT = {
     ".gz": GZ,
     ".bz2": b"BZh91AY&SY",

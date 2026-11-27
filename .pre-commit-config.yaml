@@ -59,7 +59,7 @@ repos:
       # touch only docs or CI config are not held up. CI runs everything.
       - id: pytest-short
         name: pytest (short suite)
-        entry: uv run pytest -m "not slow" -x -q --no-cov
+        entry: uv run pytest -m "not slow" -x -q --no-cov -n auto
         language: system
         pass_filenames: false
         files: ^(src/|tests/|pyproject\.toml$|uv\.lock$)
