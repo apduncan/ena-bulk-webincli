@@ -288,6 +288,27 @@ def _unknown_column(header: str) -> str:
     return message
 
 
+def unknown_columns(headers: Iterable[str]) -> list[str]:
+    """Describe every sheet column that is not recognised.
+
+    Use this once on a sheet's header row to report column problems a
+    single time, rather than once per row as :func:`parse_row` does.
+
+    Args:
+        headers: Column names as written in the sheet. Blank names are
+            ignored here.
+
+    Returns:
+        One problem message per unrecognised column, in the given
+        order, each with a suggestion when a known column is close.
+    """
+    return [
+        _unknown_column(header)
+        for header in headers
+        if header.strip() and _normalise(header) not in _COLUMNS
+    ]
+
+
 def _insert_size(value: str) -> str | None:
     """Normalise an insert size.
 

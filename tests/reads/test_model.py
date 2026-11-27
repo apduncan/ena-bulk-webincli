@@ -13,6 +13,7 @@ from ena_bulk_webincli.reads.model import (
     known_columns,
     parse_row,
     parse_rows,
+    unknown_columns,
 )
 
 TEMPLATE = Path(__file__).parents[2] / "examples" / "reads_template.tsv"
@@ -625,3 +626,37 @@ def test_template_is_tab_separated_and_valid():
     assert row.fields["LIBRARY_STRATEGY"] == "AMPLICON"
     assert [f.kind for f in row.files] == [FileKind.FASTQ, FileKind.FASTQ]
     assert all(not Path(f.path).is_absolute() for f in row.files)
+
+
+def test_unknown_columns_lists_each_once_with_suggestions():
+    """Unrecognised headers give one message each, in sheet order."""
+    headers = [
+        "experiment_name",
+        "uploaded file1",
+        "zzz",
+        "STUDY",
+        "Library Source",
+    ]
+    assert unknown_columns(headers) == [
+        "unknown column 'uploaded file1' (did you mean 'uploaded file 1'?)",
+        "unknown column 'zzz'",
+    ]
+
+
+def test_unknown_columns_accepts_every_known_column():
+    """Every accepted spelling, in any case, is recognised."""
+    columns = known_columns()
+    assert unknown_columns(columns) == []
+    assert unknown_columns(c.upper() for c in columns) == []
+
+
+def test_unknown_columns_ignores_blank_headers():
+    """Blank header names are not reported as unknown columns."""
+    assert unknown_columns(["", "  ", "experiment_name"]) == []
+
+
+def test_unknown_columns_matches_parse_row_messages():
+    """The message is the same one parse_row gives for that column."""
+    values = legacy_row()
+    values["notes"] = "x"
+    assert unknown_columns(values) == problems_of(values)
