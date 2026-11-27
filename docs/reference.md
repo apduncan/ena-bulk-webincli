@@ -1,0 +1,173 @@
+# bulk-webincli reference
+
+Details that the [README](../README.md) leaves out. `bulk-webincli COMMAND
+--help` shows the same options.
+
+## Commands and options
+
+`bulk-webincli --version` prints the tool's version and the Webin-CLI
+version it is made for.
+
+### `check SHEET`
+
+Checks the sheet offline and writes the manifests; sends nothing and needs
+no credentials or Java.
+
+| Option | Default | Meaning |
+|---|---|---|
+| `--data-dir DIR` | the sheet's folder | Folder that data file paths in the sheet are relative to |
+| `-o`, `--out DIR` | `webin-runs/<sheet name>` next to the sheet | Output folder |
+
+### `validate SHEET` and `submit SHEET`
+
+`validate` has ENA validate every row and submits nothing. It uses the
+PRODUCTION service unless `--test` is given. `submit` needs exactly one of
+`--test` or `--production`. Both skip rows already done on that service.
+
+| Option | Default | Meaning |
+|---|---|---|
+| `--test` | | Use the ENA TEST service |
+| `--production` | | `submit` only: use the real ENA service; accessions are permanent |
+| `--rerun` | off | `validate` only: validate again rows that passed before and are unchanged |
+| `--data-dir DIR` | the sheet's folder | Folder that data file paths in the sheet are relative to |
+| `-o`, `--out DIR` | `webin-runs/<sheet name>` next to the sheet | Output folder |
+| `-j`, `--jobs N` | 4 | Rows run at the same time |
+| `--java-mem SIZE` | `1g` | Advanced. Maximum Java heap per row, e.g. `512m` or `2g` |
+| `--center-name NAME` | | Advanced. Center name; for broker accounts only |
+| `--ascp` | off | Advanced. Upload with Aspera instead of FTP; `ascp` must be on `PATH` (not included in the container images) |
+| `--jar FILE` | | Advanced. Webin-CLI jar to use instead of the one from `fetch-jar` |
+
+### `fetch-jar`
+
+Downloads the pinned Webin-CLI jar from GitHub into the cache and verifies
+its SHA-256 checksum. Not needed in the containers or when `--jar` or
+`WEBIN_CLI_JAR` points at a jar.
+
+| Option | Default | Meaning |
+|---|---|---|
+| `--force` | off | Download again even if present |
+
+### `synth OUT_DIR`
+
+Writes synthetic 16S amplicon reads (gzipped FASTQ) and a matching
+`reads.tsv` into `OUT_DIR`, for trying the tool out and for benchmarks. It
+refuses to overwrite existing files. Never submit these to PRODUCTION.
+
+| Option | Default | Meaning |
+|---|---|---|
+| `--samples N` | 8 | Number of samples (rows) |
+| `--size-mb MB` | 90.0 | Compressed size of each file, in MB |
+| `--paired` / `--single` | paired | Paired or single-end reads |
+| `--read-length N` | 250 | Read length in bases |
+| `--study ACCESSION` | placeholder | Study accession on the ENA TEST service |
+| `--sample ACCESSION` | placeholder | Sample accession on the ENA TEST service |
+| `--seed N` | 1 | Random seed; the same seed gives the same files |
+| `--prefix TEXT` | `synth` | Start of sample and file names |
+| `-j`, `--jobs N` | one per CPU | Worker processes used to write the files |
+
+Without `--study` and `--sample` the sheet has placeholder accessions and
+only works with `check`.
+
+## Environment variables
+
+| Variable | Meaning |
+|---|---|
+| `WEBIN_USERNAME` | Webin account name, e.g. `Webin-12345` |
+| `WEBIN_PASSWORD` | Webin account password |
+| `WEBIN_CLI_JAR` | A Webin-CLI jar to use when `--jar` is not given (set in the containers) |
+| `XDG_CACHE_HOME` | If set to an absolute path, `fetch-jar` uses `$XDG_CACHE_HOME/ena-bulk-webincli/` instead of `~/.cache/ena-bulk-webincli/` |
+
+The jar is looked for in this order: `--jar`, `WEBIN_CLI_JAR`, the
+`fetch-jar` cache. Java 17 or newer must be on `PATH`.
+
+## Sheet columns
+
+Column names are matched ignoring case and surrounding spaces, and spaces
+and underscores are interchangeable. Each column can also be given by its
+manifest field name (e.g. `STUDY`, `NAME`, `INSTRUMENT`, `DESCRIPTION`).
+Empty cells are ignored.
+
+| Column | Manifest field | Required |
+|---|---|---|
+| `study_accession` | `STUDY` | yes |
+| `sample_accession` | `SAMPLE` | yes |
+| `experiment_name` | `NAME` | yes |
+| `sequencing_platform` | `PLATFORM` | no |
+| `sequencing_instrument` | `INSTRUMENT` | yes |
+| `library_name` | `LIBRARY_NAME` | no |
+| `library_source` | `LIBRARY_SOURCE` | yes |
+| `library_selection` | `LIBRARY_SELECTION` | yes |
+| `library_strategy` | `LIBRARY_STRATEGY` | yes |
+| `library_description` | `DESCRIPTION` | no |
+| `library_construction_protocol` | `LIBRARY_CONSTRUCTION_PROTOCOL` | no |
+| `insert_size` | `INSERT_SIZE` | no; a positive whole number |
+| `submission_tool` | `SUBMISSION_TOOL` | no; defaults to `ena-bulk-webincli` |
+| `submission_tool_version` | `SUBMISSION_TOOL_VERSION` | no; defaults to this tool's version |
+
+Data file columns: `uploaded file 1` to `uploaded file 10` (type taken from
+the extension), or `fastq`, `fastq_1` to `fastq_10`, `bam`, `cram`. A row
+has 1 to 10 FASTQ files, or exactly one BAM, or exactly one CRAM file,
+never a mix. Recognised extensions: `.fastq` and `.fq`, optionally followed
+by `.gz` or `.bz2`; `.bam`; `.cram`.
+
+`experiment_name` also names the row's files and folders, the way Webin-CLI
+names its own: characters other than letters, digits, `-`, `_` and `.`
+become `_`, repeated `_` become one, and `_` at the start or end are
+dropped. Names must still be unique after this (also ignoring case) and
+must not become empty or only dots. A row that cannot be read at all is
+called `row N` in messages.
+
+`.xlsx` files are read from the first worksheet; old `.xls` files are not
+supported. Text files must be UTF-8. The first non-empty row is the
+header, and row numbers are those a spreadsheet program shows.
+
+## Row status
+
+| Status | In the report | Meaning |
+|---|---|---|
+| `VALIDATED` | Validated | Webin-CLI validation passed; nothing was submitted |
+| `SUBMITTED` | Submitted | Submitted; this run's receipt or output confirmed it |
+| `FAILED` | Failed | Webin-CLI reported a problem, or the outcome could not be confirmed |
+| `PREFLIGHT_FAILED` | Failed local checks | The offline checks failed; never sent |
+| `SKIPPED` | Skipped | Already done on this service; earlier accessions are repeated in the report |
+| `CANCELLED` | Cancelled | The run was interrupted before this row finished |
+
+A row counts as done on a service when it was `SUBMITTED` there (for both
+commands), or, for `validate`, `VALIDATED` there and unchanged since
+(unless `--rerun`). A row is "changed" when its manifest, or the path,
+size or modification time of one of its data files, differs.
+
+## results.tsv
+
+Tab-separated, one line per row per service, kept across runs. Columns:
+`object_type`, `alias` (the `experiment_name`), `row`, `status`,
+`original_status`, `environment` (`test` or `production`), `fingerprint`
+(detects changed rows), `accessions` (`kind=ACCESSION` pairs joined by
+`;`), `error` and `notes` (messages joined by ` | `), `log`, `duration_s`,
+`attempts`. A `SUBMITTED` line is only ever replaced by a newer
+`SUBMITTED` line. Skipped rows do not change their line. If `results.tsv`
+cannot be written at the end of a run, the accessions are printed on the
+terminal instead and the exit code is 1.
+
+## Output folder
+
+| Path | Contents |
+|---|---|
+| `results.tsv` | The record described above |
+| `report.md` | Report of the latest run |
+| `manifests/<name>.txt` | Webin-CLI manifest of each row |
+| `logs/<service>/<name>.log` | Full Webin-CLI output of each row, with the command run (no password) |
+| `webin/<service>/<name>/` | Webin-CLI's output folder for the row: `webin-cli.report`, `submit.json` (what Webin-CLI has submitted from here) and `reads/<name>/validate/*.report`, `reads/<name>/submit/receipt.xml` |
+| `history/<timestamp>/` | Copies of `results.tsv` and `report.md` taken before a run changed them |
+| `.lock` | Held while a run uses the folder; a second run exits with code 2 |
+
+## Exit codes
+
+| Code | Meaning |
+|---|---|
+| 0 | Every row succeeded or was already done |
+| 1 | At least one row did not succeed, or the results could not be saved |
+| 2 | Usage or setup problem (bad option, unreadable sheet, no Java or jar, no credentials, folder in use); nothing was sent |
+| 130 | Interrupted by Ctrl-C, after writing the reports |
+| 143 | Stopped by SIGTERM (e.g. Slurm `scancel` or a time limit), after writing the reports |
+| 129 | Stopped by SIGHUP (e.g. the terminal closed), after writing the reports |
