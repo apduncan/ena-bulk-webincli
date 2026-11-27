@@ -10,6 +10,8 @@ from enum import StrEnum
 from pathlib import Path
 from typing import Protocol, runtime_checkable
 
+from ena_bulk_webincli.config import Environment
+
 
 class Status(StrEnum):
     """Outcome of one task."""
@@ -55,6 +57,12 @@ class TaskResult:
         retryable: Whether a failure was a system or network error
             (worth retrying) rather than a problem with the input.
         row: 1-based row number in the source sheet, if known.
+        environment: Submission service the outcome belongs to. A
+            success on the test service says nothing about production,
+            so resuming must compare this.
+        original_status: For a ``SKIPPED`` result, the successful
+            status carried forward from the earlier run; otherwise
+            None.
     """
 
     object_type: str
@@ -68,6 +76,8 @@ class TaskResult:
     attempts: int = 1
     retryable: bool = False
     row: int | None = None
+    environment: Environment | None = None
+    original_status: Status | None = None
 
 
 @runtime_checkable
