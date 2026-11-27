@@ -36,16 +36,57 @@ def make_row(*files: ReadFile, name: str = "exp1", **fields: str) -> ReadRow:
         ("..", ".."),
         ("../x", ".._x"),
         ("tab\there", "tab_here"),
-        ("Ünïcödé", "_n_c_d_"),
-        ("emoji\U0001f600", "emoji_"),
+        ("Ünïcödé", "n_c_d"),
+        ("emoji\U0001f600", "emoji"),
         ('a:b*c?d"e<f>g|h', "a_b_c_d_e_f_g_h"),
-        ("x+y=z (1) [2] {3}", "x_y_z__1___2___3_"),
+        ("x+y=z (1) [2] {3}", "x_y_z_1_2_3"),
         ("ABCxyz0189", "ABCxyz0189"),
+        ("__a__b__", "a_b"),
+        ("___", "_"),
+        ("", ""),
+        (" . ", "."),
     ],
 )
 def test_safe_name_matches_webin_cli(name, expected):
-    """Only ASCII letters, digits, '-', '_' and '.' survive."""
+    """Unsafe characters become '_', runs collapse, ends are trimmed."""
     assert safe_name(name) == expected
+
+
+AWKWARD_NAMES = [
+    "",
+    "_",
+    "__",
+    "a",
+    "_a",
+    "a_",
+    "__a__",
+    "a  b",
+    "a__b",
+    "a_ _b",
+    ".",
+    "..",
+    "._.",
+    "_._",
+    " .. ",
+    "-_-",
+    "x/../y",
+    "tab\there",
+    "\x00\x1b[31m",
+    "Ünïcödé",
+    "über_",
+    "日本語",
+    "a.b-c_d",
+    "(1)",
+    "___x___y___",
+]
+
+
+@pytest.mark.parametrize("name", AWKWARD_NAMES)
+def test_safe_name_agrees_with_backend(name):
+    """The reads rule and the backend's copy of Webin-CLI's rule agree."""
+    from ena_bulk_webincli.backends.webin_cli import _safe_name
+
+    assert safe_name(name) == _safe_name(name)
 
 
 def test_render_manifest_paired_fastq():
@@ -89,10 +130,11 @@ def test_render_manifest_overrides():
 
 
 @pytest.mark.parametrize("override", ["study", "sample"])
-def test_render_manifest_override_rejects_tabs(override):
-    """An override with a tab would corrupt the manifest."""
-    with pytest.raises(ValueError, match="tab or line break"):
-        render_manifest(make_row(), **{override: "A\tB"})
+@pytest.mark.parametrize("bad", ["A\tB", "A\nB", "A\x1bB", "A\x85B"])
+def test_render_manifest_override_rejects_tabs(override, bad):
+    """An override with a control character would corrupt the manifest."""
+    with pytest.raises(ValueError, match="control character"):
+        render_manifest(make_row(), **{override: bad})
 
 
 def test_render_manifest_path_written_as_given():

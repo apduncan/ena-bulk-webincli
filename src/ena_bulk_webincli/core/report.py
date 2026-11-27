@@ -136,6 +136,7 @@ def render_report(info: RunInfo, results: Sequence[TaskResult]) -> str:
     blocks = [
         f"# {_title(info, summary)}",
         *_warnings(info),
+        *_attention(results),
         _details(info, summary),
         _counts(summary),
     ]
@@ -221,6 +222,22 @@ def _warnings(info: RunInfo) -> list[str]:
             f"Rows were checked against {where} service."
         )
     return notices
+
+
+def _attention(results: Sequence[TaskResult]) -> list[str]:
+    """Quote every result's warnings prominently under the title.
+
+    Args:
+        results: All results of the run.
+
+    Returns:
+        One Markdown blockquote per warning, in row order.
+    """
+    return [
+        f"> **Attention: {_name_and_row(result)}.** {_prose(warning)}"
+        for result in sorted(results, key=_sort_key)
+        for warning in result.warnings
+    ]
 
 
 def _details(info: RunInfo, summary: Summary) -> str:
@@ -391,7 +408,7 @@ def _skipped_section(results: list[TaskResult]) -> str:
     """Tabulate objects skipped because an earlier run already did them.
 
     The earlier outcome, its service and every accession are shown, so
-    that after a resumed submission all accessions are in this report.
+    that after a repeated run all accessions are in this report.
 
     Args:
         results: Skipped results, in display order.
@@ -467,9 +484,8 @@ def _next_steps(info: RunInfo, results: Sequence[TaskResult]) -> str:
     steps: list[str] = []
     if info.interrupted or Status.CANCELLED in statuses:
         steps.append(
-            "The run did not finish. Run the same command again with "
-            "`--resume` to carry on: rows that already succeeded are "
-            "skipped."
+            "The run did not finish. Run the same command again to "
+            "carry on: rows already done are skipped."
         )
     if Status.PREFLIGHT_FAILED in statuses:
         steps.append(
@@ -481,13 +497,13 @@ def _next_steps(info: RunInfo, results: Sequence[TaskResult]) -> str:
         steps.append(
             "Read the messages under **Failed** (the log file has the "
             "full output), correct those rows in your sheet or files, "
-            "then run the same command again with `--resume` so only "
-            "the unfinished rows are sent."
+            "then run the same command again: rows already done are "
+            "skipped, so only the unfinished rows are sent."
         )
         if any(r.retryable for r in results if r.status is Status.FAILED):
             steps.append(
                 "Some failures looked like temporary network or service "
-                "problems; running again with `--resume` later may be "
+                "problems; running the same command again later may be "
                 "enough to fix them."
             )
     if not steps and not results:

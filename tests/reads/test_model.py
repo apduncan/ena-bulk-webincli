@@ -323,13 +323,23 @@ def test_parse_row_submission_tool_from_sheet():
     ]
 
 
-@pytest.mark.parametrize("bad", ["a\tb", "a\nb", "a\rb"])
-def test_parse_row_rejects_tabs_and_newlines(bad):
-    """Values with tabs or line breaks would corrupt the manifest."""
-    assert problems_of(legacy_row(library_description=bad)) == [
-        "library_description contains a tab or line break, which would"
-        " corrupt the manifest"
-    ]
+@pytest.mark.parametrize(
+    "bad", ["a\tb", "a\nb", "a\rb", "a\x00b", "a\x1b[31mb", "a\x7fb", "a\x85b"]
+)
+@pytest.mark.parametrize("column", ["library_description", "experiment_name"])
+def test_parse_row_rejects_control_characters(bad, column):
+    """Any C0 or C1 control character in a value is refused."""
+    problems = problems_of(legacy_row(**{column: bad}))
+    assert problems[0] == (
+        f"{column} contains a control character (such as a tab or line"
+        " break), which would corrupt the manifest"
+    )
+
+
+def test_parse_row_allows_non_ascii_text():
+    """Ordinary non-ASCII letters are not control characters."""
+    row = parse_row(legacy_row(library_description="Ünïcödé 日本 é"), 2)
+    assert row.fields["DESCRIPTION"] == "Ünïcödé 日本 é"
 
 
 def test_parse_row_same_field_two_spellings_agree():

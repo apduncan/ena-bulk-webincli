@@ -152,7 +152,7 @@ _SUFFIXES: tuple[tuple[re.Pattern[str], FileKind], ...] = (
 
 _INSERT_SIZE = re.compile(r"(\d+)(?:\.0*)?")
 
-_BAD_CHARS = re.compile(r"[\t\r\n]")
+_BAD_CHARS = re.compile(r"[\x00-\x1f\x7f-\x9f]")
 
 
 @dataclass(frozen=True)
@@ -355,7 +355,8 @@ def _collect(
             continue
         if _BAD_CHARS.search(value):
             problems.append(
-                f"{name} contains a tab or line break, which would corrupt"
+                f"{name} contains a control character (such as a tab or"
+                " line break), which would corrupt"
                 " the manifest"
             )
             continue

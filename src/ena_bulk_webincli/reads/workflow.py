@@ -5,27 +5,36 @@ command line, tests and future front ends can share them:
 
 1. :func:`prepare` reads the sheet, checks every row offline and writes
    a manifest for each row that passed. Problems with the sheet as a
-   whole (unreadable, unknown columns) raise :class:`SetupError`;
-   problems with single rows are recorded on those rows and never stop
-   the others.
-2. :func:`plan_run` decides what happens to each row: rows that failed
-   the local checks get a ``PREFLIGHT_FAILED`` result, rows already done
-   in an earlier run (``--resume``) are carried forward as ``SKIPPED``
-   and the rest are to be run.
+   whole (unreadable, unknown columns, inside the output directory)
+   raise :class:`SetupError`; problems with single rows are recorded on
+   those rows and never stop the others.
+2. :func:`plan_run` reads the cumulative record ``results.tsv`` and
+   decides what happens to each row: rows that failed the local checks
+   get a ``PREFLIGHT_FAILED`` result, rows already done on this service
+   are carried forward as ``SKIPPED`` and the rest are to be run. A
+   submitted row is never sent again; a validated row is validated
+   again only if it changed since (or with ``rerun``).
 3. :func:`execute` runs the remaining rows through Webin-CLI with the
-   engine and writes ``results.tsv`` and ``report.md``. The ledger is
-   rewritten after every finished row, so a hard kill loses nothing
-   already done, and both files are written even when the run is
-   interrupted or fails unexpectedly. Earlier reports in the output
-   directory are moved to ``history/`` first, never overwritten.
+   engine and merges the outcomes into ``results.tsv``; ``report.md``
+   describes this run. The ledger is rewritten after every finished
+   row, so a hard kill loses nothing already done, and both files are
+   written even when the run is interrupted or fails unexpectedly. The
+   previous ``results.tsv`` and ``report.md`` are first copied to
+   ``history/``.
 
-Output layout under the output directory::
+Hold :func:`lock_output` around these steps so that two runs never
+share an output directory at the same time.
+
+Output layout under the output directory, by default
+``<sheet's folder>/webin-runs/<sheet name>/``::
 
     manifests/<safe name>.txt
     webin/<service>/<safe name>/     Webin-CLI -outputDir, one per row
     logs/<service>/<safe name>.log   full Webin-CLI output
-    results.tsv  report.md
-    history/<timestamp>/             reports of earlier runs
+    results.tsv                      cumulative record, both services
+    report.md                        this run
+    history/<timestamp>/             copies of earlier results/reports
+    .lock
 
 Webin-CLI output and logs are kept apart per service (``test`` or
 ``production``) because Webin-CLI remembers what it has submitted in its
@@ -35,22 +44,32 @@ look already done.
 
 import contextlib
 import dataclasses
+import fcntl
+import filecmp
+import hashlib
 import os
 import re
+import shutil
 import time
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterator, Mapping
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
 
 from ena_bulk_webincli import __version__
-from ena_bulk_webincli.backends.webin_cli import WebinCliSettings
-from ena_bulk_webincli.config import Environment, Mode
+from ena_bulk_webincli.backends.webin_cli import (
+    WebinCliSettings,
+    WebinCliTask,
+)
+from ena_bulk_webincli.config import Credentials, Environment, Mode
 from ena_bulk_webincli.core.engine import run_tasks
 from ena_bulk_webincli.core.ledger import (
     LedgerError,
+    LedgerKey,
     carry_forward,
     is_done,
+    is_submitted,
+    merge_results,
     read_ledger,
     write_ledger,
 )
@@ -62,14 +81,20 @@ from ena_bulk_webincli.core.report import (
 )
 from ena_bulk_webincli.core.table import TableError, read_table
 from ena_bulk_webincli.core.task import Status, Task, TaskResult
-from ena_bulk_webincli.reads.manifest import safe_name, write_manifest
+from ena_bulk_webincli.reads.manifest import (
+    render_manifest,
+    safe_name,
+    write_manifest,
+)
 from ena_bulk_webincli.reads.model import (
     ReadRow,
     parse_rows,
     unknown_columns,
 )
-from ena_bulk_webincli.reads.preflight import check_rows
-from ena_bulk_webincli.reads.task import OBJECT_TYPE, ReadTask
+from ena_bulk_webincli.reads.preflight import check_rows, resolve_file
+
+OBJECT_TYPE: str = "reads"
+"""Object type of read submissions in results and reports."""
 
 RETRY_BACKOFF: float = 5.0
 """Seconds before the first retry of a row; the n-th waits n times
@@ -93,6 +118,7 @@ _MEMORY_UNITS: dict[str, int] = {
     "t": 1024**4,
 }
 _NAME_KEYS: frozenset[str] = frozenset({"experiment_name", "name"})
+_ARCHIVE_RE = re.compile(r"(\d{8}-\d{6})(?:-(\d+))?")
 _ERROR_STOP_NOTE: str = (
     "Not finished because the run stopped on an unexpected error."
 )
@@ -106,7 +132,7 @@ class SetupError(Exception):
 
 
 # ---------------------------------------------------------------------------
-# Output layout
+# Output layout, lock and history
 # ---------------------------------------------------------------------------
 
 
@@ -137,8 +163,23 @@ class OutputLayout:
 
     @property
     def history(self) -> Path:
-        """Directory that earlier reports are moved into."""
+        """Directory that earlier reports are copied into."""
         return self.root / "history"
+
+    @property
+    def lock(self) -> Path:
+        """File locked while a run uses this directory."""
+        return self.root / ".lock"
+
+    @property
+    def generated(self) -> tuple[Path, ...]:
+        """Directories whose contents this tool writes."""
+        return (
+            self.history,
+            self.manifests,
+            self.root / "webin",
+            self.root / "logs",
+        )
 
     def webin_dir(self, environment: Environment, name: str) -> Path:
         """Return the Webin-CLI output directory of a row.
@@ -170,43 +211,161 @@ class OutputLayout:
 def default_out_dir(sheet: Path) -> Path:
     """Return the default output directory for a sheet.
 
+    It sits next to the sheet, so it does not depend on the current
+    directory and two sheets in different folders never share one.
+
     Args:
         sheet: The input sheet.
 
     Returns:
-        ``./webin-runs/<sheet stem>`` under the current directory.
+        ``<sheet's folder>/webin-runs/<sheet stem>``, absolute.
     """
-    return Path.cwd() / "webin-runs" / sheet.stem
+    sheet = sheet.resolve()
+    return sheet.parent / "webin-runs" / sheet.stem
+
+
+def output_dir(sheet: Path, out: Path | None = None) -> Path:
+    """Return the absolute output directory of a run.
+
+    Args:
+        sheet: The input sheet.
+        out: The ``--out`` option, if given.
+
+    Returns:
+        ``out`` resolved, or :func:`default_out_dir`.
+    """
+    return default_out_dir(sheet) if out is None else out.resolve()
+
+
+@contextlib.contextmanager
+def lock_output(root: Path) -> Iterator[None]:
+    """Hold an exclusive lock on an output directory.
+
+    The directory is created if needed. The lock is an advisory
+    ``flock`` on ``<root>/.lock``, released when the block ends or the
+    process dies.
+
+    Args:
+        root: The output directory.
+
+    Yields:
+        Nothing; the lock is held while the block runs.
+
+    Raises:
+        SetupError: If the directory cannot be created, or another run
+            holds the lock.
+    """
+    layout = OutputLayout(root)
+    try:
+        root.mkdir(parents=True, exist_ok=True)
+        handle = os.open(layout.lock, os.O_RDWR | os.O_CREAT, 0o644)
+    except OSError as exc:
+        raise SetupError(
+            f"Cannot use the output directory {root}: "
+            f"{exc.strerror or exc}. Choose another one with --out."
+        ) from exc
+    try:
+        try:
+            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise SetupError(
+                f"Another bulk-webincli run is using {root}. Wait for it "
+                "to finish (two runs must never share an output "
+                "directory), or choose another --out."
+            ) from None
+        try:
+            yield
+        finally:
+            fcntl.flock(handle, fcntl.LOCK_UN)
+    finally:
+        os.close(handle)
 
 
 def archive_previous(layout: OutputLayout, when: datetime) -> Path | None:
-    """Move an earlier run's reports out of the way.
+    """Copy the current results and report into ``history/``.
 
     ``results.tsv`` and ``report.md`` may hold the only local record of
-    real accessions, so they are never overwritten: they are moved into
-    ``history/<timestamp>/`` instead.
+    real accessions, so a copy is kept before a run changes them. The
+    originals stay in place. Nothing in ``history/`` is ever
+    overwritten; if both files are unchanged since the latest copy,
+    no new copy is made.
 
     Args:
         layout: The output layout.
         when: Time used to name the history directory.
 
     Returns:
-        The directory the files were moved to, or None if there was
-        nothing to move.
+        The new history directory, or None if there was nothing new to
+        copy.
+
+    Raises:
+        SetupError: If the copy cannot be made.
     """
-    existing = [p for p in (layout.results, layout.report) if p.exists()]
+    existing = [p for p in (layout.results, layout.report) if p.is_file()]
     if not existing:
         return None
+    latest = _latest_archive(layout.history)
+    if latest is not None and _same_files(existing, latest):
+        return None
     stamp = when.strftime("%Y%m%d-%H%M%S")
-    target = layout.history / stamp
     number = 1
-    while target.exists():
-        number += 1
-        target = layout.history / f"{stamp}-{number}"
-    target.mkdir(parents=True)
-    for path in existing:
-        path.replace(target / path.name)
+    try:
+        layout.history.mkdir(parents=True, exist_ok=True)
+        while True:
+            target = layout.history / (
+                stamp if number == 1 else f"{stamp}-{number}"
+            )
+            try:
+                target.mkdir()
+                break
+            except FileExistsError:
+                number += 1
+        for path in existing:
+            shutil.copy2(path, target / path.name)
+    except OSError as exc:
+        raise SetupError(
+            f"Cannot copy the earlier results into {layout.history}: "
+            f"{exc.strerror or exc}. Nothing was changed."
+        ) from exc
     return target
+
+
+def _latest_archive(history: Path) -> Path | None:
+    """Find the most recent history directory.
+
+    Args:
+        history: The ``history/`` directory.
+
+    Returns:
+        The latest ``<stamp>[-<n>]`` directory, or None.
+    """
+    if not history.is_dir():
+        return None
+    found: list[tuple[str, int, Path]] = []
+    for path in history.iterdir():
+        match = _ARCHIVE_RE.fullmatch(path.name)
+        if match and path.is_dir():
+            found.append((match[1], int(match[2] or 1), path))
+    return max(found)[2] if found else None
+
+
+def _same_files(files: list[Path], archive: Path) -> bool:
+    """Whether an archive holds exactly these files, unchanged.
+
+    Args:
+        files: The current files.
+        archive: A history directory.
+
+    Returns:
+        True if the archive has the same file names with the same
+        contents.
+    """
+    names = {path.name for path in archive.iterdir() if path.is_file()}
+    if names != {path.name for path in files}:
+        return False
+    return all(
+        filecmp.cmp(path, archive / path.name, shallow=False) for path in files
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -220,20 +379,27 @@ class CheckedRow:
 
     Attributes:
         number: 1-based row number in the sheet.
-        name: The manifest ``NAME``, if it could be found.
+        name: The manifest ``NAME`` of a parsed row; None if the row
+            could not be parsed.
+        raw_name: The experiment name as written, for a row that could
+            not be parsed; shown in messages only.
         files: Data file paths as written in the sheet (empty if the
             row could not be parsed).
         problems: Everything wrong with the row; empty if it passed.
         read: The parsed row, if parsing succeeded.
         manifest: The written manifest, only for rows that passed.
+        fingerprint: Digest of the manifest and the data files' paths,
+            sizes and modification times, only for rows that passed.
     """
 
     number: int
     name: str | None
+    raw_name: str | None = None
     files: tuple[str, ...] = ()
     problems: tuple[str, ...] = ()
     read: ReadRow | None = None
     manifest: Path | None = None
+    fingerprint: str | None = None
 
     @property
     def ok(self) -> bool:
@@ -242,8 +408,12 @@ class CheckedRow:
 
     @property
     def alias(self) -> str:
-        """The name used in results: the NAME, or ``row <n>``."""
-        return self.name or f"row {self.number}"
+        """The name used in results.
+
+        The NAME of a parsed row, else ``row <n>``, so an unreadable
+        row can never be mistaken for a real one.
+        """
+        return self.name if self.name is not None else f"row {self.number}"
 
     def failure(self, environment: Environment | None) -> TaskResult:
         """Make the ``PREFLIGHT_FAILED`` result of a failed row.
@@ -254,11 +424,15 @@ class CheckedRow:
         Returns:
             A result listing the row's problems.
         """
+        notes = []
+        if self.name is None and self.raw_name is not None:
+            notes.append(f"experiment_name in the sheet: {self.raw_name!r}")
         return TaskResult(
             object_type=OBJECT_TYPE,
             alias=self.alias,
             status=Status.PREFLIGHT_FAILED,
             errors=list(self.problems),
+            notes=notes,
             attempts=0,
             row=self.number,
             environment=environment,
@@ -305,11 +479,13 @@ def prepare(
         The checked rows and where things are.
 
     Raises:
-        SetupError: If the data directory is missing, the sheet cannot
-            be read, it has unknown columns, or the output directory
-            cannot be written.
+        SetupError: If the data directory is missing, the sheet is one
+            of this tool's own outputs, cannot be read or has unknown
+            columns, or the output directory cannot be written.
     """
     sheet = sheet.resolve()
+    layout = OutputLayout(output_dir(sheet, out))
+    _check_sheet_location(sheet, layout)
     data_dir = (sheet.parent if data_dir is None else data_dir).resolve()
     if not data_dir.is_dir():
         raise SetupError(
@@ -329,8 +505,6 @@ def prepare(
             + "Rename or remove them. Column names are matched ignoring "
             "case, and spaces and underscores are interchangeable."
         )
-    root = default_out_dir(sheet) if out is None else out
-    layout = OutputLayout(root.resolve())
     try:
         layout.manifests.mkdir(parents=True, exist_ok=True)
     except OSError as exc:
@@ -348,15 +522,17 @@ def prepare(
             rows.append(
                 CheckedRow(
                     number=raw.number,
-                    name=_raw_name(raw.values),
+                    name=None,
+                    raw_name=_raw_name(raw.values),
                     problems=tuple(bad.get(raw.number, ())),
                 )
             )
             continue
         row_problems = tuple(problems.get(raw.number, ()))
-        manifest = None
+        manifest = fingerprint = None
         if not row_problems:
             manifest = _write(read, layout)
+            fingerprint = row_fingerprint(read, data_dir)
         rows.append(
             CheckedRow(
                 number=raw.number,
@@ -365,11 +541,56 @@ def prepare(
                 problems=row_problems,
                 read=read,
                 manifest=manifest,
+                fingerprint=fingerprint,
             )
         )
     return Prepared(
         sheet=sheet, data_dir=data_dir, layout=layout, rows=tuple(rows)
     )
+
+
+def _check_sheet_location(sheet: Path, layout: OutputLayout) -> None:
+    """Refuse a sheet that is one of this tool's own outputs.
+
+    Args:
+        sheet: The resolved sheet path.
+        layout: The output layout.
+
+    Raises:
+        SetupError: If the sheet is ``results.tsv`` or ``report.md`` of
+            the output directory, or lies inside a folder this tool
+            writes to.
+    """
+    inside = any(sheet.is_relative_to(folder) for folder in layout.generated)
+    if sheet in (layout.results, layout.report) or inside:
+        raise SetupError(
+            f"{sheet} is one of this tool's own output files in "
+            f"{layout.root}. Use your own sheet (copy it elsewhere if "
+            "needed), or choose another --out."
+        )
+
+
+def row_fingerprint(read: ReadRow, data_dir: Path) -> str:
+    """Fingerprint what would be sent for a row.
+
+    Args:
+        read: The parsed row.
+        data_dir: Directory relative data file paths are relative to.
+
+    Returns:
+        The SHA-256 of the manifest text and, for each data file, its
+        resolved path, size and modification time in nanoseconds.
+    """
+    digest = hashlib.sha256(render_manifest(read).encode("utf-8"))
+    for file in read.files:
+        path = resolve_file(file.path, data_dir)
+        try:
+            info = path.stat()
+            identity = f"{info.st_size}\0{info.st_mtime_ns}"
+        except OSError:
+            identity = "missing"
+        digest.update(f"\0{path}\0{identity}".encode("utf-8", "replace"))
+    return digest.hexdigest()
 
 
 def _write(read: ReadRow, layout: OutputLayout) -> Path:
@@ -402,13 +623,12 @@ def _raw_name(values: Mapping[str, str]) -> str | None:
 
     Returns:
         The value of the ``experiment_name`` or ``NAME`` column, if
-        present and usable on one line.
+        present.
     """
     for header, value in values.items():
         key = re.sub(r"[\s_]+", "_", header.strip().lower())
-        text = value.strip()
-        if key in _NAME_KEYS and text and not re.search(r"[\t\r\n]", text):
-            return text
+        if key in _NAME_KEYS and value.strip():
+            return value.strip()
     return None
 
 
@@ -425,6 +645,7 @@ class RunPlan:
         prepared: The checked sheet.
         mode: Validate or submit.
         environment: The submission service.
+        records: The ledger as it was before this run.
         decided: Results already known before running, keyed by row
             number: ``PREFLIGHT_FAILED`` and ``SKIPPED`` rows.
         to_run: Rows to send to Webin-CLI, in sheet order.
@@ -433,6 +654,7 @@ class RunPlan:
     prepared: Prepared
     mode: Mode
     environment: Environment
+    records: dict[LedgerKey, TaskResult] = field(default_factory=dict)
     decided: dict[int, TaskResult] = field(default_factory=dict)
     to_run: tuple[CheckedRow, ...] = ()
 
@@ -453,83 +675,105 @@ def plan_run(
     mode: Mode,
     environment: Environment,
     *,
-    resume: bool = False,
+    rerun: bool = False,
 ) -> RunPlan:
-    """Decide which rows to run.
+    """Decide which rows to run, from the record in ``results.tsv``.
 
-    With ``resume``, a row whose name was already done on the same
-    service in the earlier ``results.tsv`` is skipped even if its data
-    files have gone since, as long as its name is unique in the sheet.
+    For each row the record for this service decides:
+
+    * submitted: never sent again, whatever the mode; ``SKIPPED`` with
+      its accessions, plus a warning if the row changed since;
+    * validated (validate only): ``SKIPPED`` if the row's fingerprint
+      is unchanged and ``rerun`` is not set, else validated again;
+    * anything else, or no record: run.
+
+    Rows failing the local checks are ``PREFLIGHT_FAILED``; if they were
+    submitted earlier, a note says that record is kept.
 
     Args:
         prepared: The checked sheet.
         mode: Validate or submit.
         environment: The submission service.
-        resume: Skip rows done in the earlier run in the same output
-            directory.
+        rerun: Validate again rows validated before (never applies to
+            submitted rows).
 
     Returns:
         The plan.
 
     Raises:
-        SetupError: If ``resume`` is set and the earlier ledger cannot
-            be read.
+        SetupError: If the existing ledger cannot be read.
     """
-    previous: dict[tuple[str, str], TaskResult] = {}
-    if resume:
-        try:
-            previous = read_ledger(prepared.layout.results)
-        except LedgerError as exc:
-            raise SetupError(
-                f"{exc} Cannot resume; move the file away or run without "
-                "--resume."
-            ) from exc
-    clashes = _name_counts(prepared.rows)
+    try:
+        records = read_ledger(prepared.layout.results)
+    except LedgerError as exc:
+        raise SetupError(
+            f"{exc} This file is the record of earlier runs, so it is "
+            "never overwritten: fix it, or move it away to start a new "
+            "record (or choose another --out)."
+        ) from exc
+    service = environment.value.upper()
     decided: dict[int, TaskResult] = {}
     to_run: list[CheckedRow] = []
     for row in prepared.rows:
-        earlier = (
-            previous.get((OBJECT_TYPE, row.name))
-            if row.read is not None and row.name is not None
+        record = (
+            records.get((OBJECT_TYPE, row.name, environment))
+            if row.name is not None
             else None
         )
-        if (
-            earlier is not None
-            and row.name is not None
-            and clashes[safe_name(row.name).lower()] == 1
-            and is_done(earlier, mode, environment)
+        if not row.ok:
+            failure = row.failure(environment)
+            if record is not None and is_submitted(record):
+                failure.notes.append(
+                    f"Already submitted to ENA {service} in an earlier run"
+                    f"{_as(record)}; that record is kept in results.tsv."
+                )
+            decided[row.number] = failure
+        elif record is not None and is_done(
+            record, mode, environment, row.fingerprint, rerun=rerun
         ):
-            decided[row.number] = dataclasses.replace(
-                carry_forward(earlier), row=row.number
+            skipped = dataclasses.replace(
+                carry_forward(record),
+                row=row.number,
             )
-        elif not row.ok:
-            decided[row.number] = row.failure(environment)
+            changed = (
+                record.fingerprint is not None
+                and record.fingerprint != row.fingerprint
+            )
+            if is_submitted(record) and changed:
+                skipped.warnings.append(
+                    f"This row has changed since it was submitted to ENA "
+                    f"{service}{_as(record)} and was NOT sent again. To "
+                    "deposit the changed data, give the row a new "
+                    "experiment_name."
+                )
+            decided[row.number] = skipped
         else:
             to_run.append(row)
     return RunPlan(
         prepared=prepared,
         mode=mode,
         environment=environment,
+        records=records,
         decided=decided,
         to_run=tuple(to_run),
     )
 
 
-def _name_counts(rows: tuple[CheckedRow, ...]) -> dict[str, int]:
-    """Count parsed rows per name as saved on disk.
+def _as(record: TaskResult) -> str:
+    """Describe a record's accessions for a message.
 
     Args:
-        rows: The checked rows.
+        record: A ledger record.
 
     Returns:
-        Number of rows per lower-case safe name.
+        E.g. ``" as run ERR1, experiment ERX1"``, or ``""``.
     """
-    counts: dict[str, int] = {}
-    for row in rows:
-        if row.read is not None and row.name is not None:
-            key = safe_name(row.name).lower()
-            counts[key] = counts.get(key, 0) + 1
-    return counts
+    if not record.accessions:
+        return ""
+    return " as " + ", ".join(
+        f"{kind} {accession}"
+        for kind, accession in sorted(record.accessions.items())
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -547,7 +791,9 @@ class RunOutcome:
         summary: Totals for the run.
         ledger: Path of ``results.tsv``.
         report: Path of ``report.md``.
-        archived: Where earlier reports were moved, if anywhere.
+        archived: Where the previous results were copied, if anywhere.
+        ledger_error: Why ``results.tsv`` could not be written, if so.
+        report_error: Why ``report.md`` could not be written, if so.
     """
 
     info: RunInfo
@@ -556,6 +802,32 @@ class RunOutcome:
     ledger: Path
     report: Path
     archived: Path | None
+    ledger_error: str | None = None
+    report_error: str | None = None
+
+
+def check_credentials(credentials: Credentials) -> None:
+    """Make sure credentials can be handed to Webin-CLI.
+
+    Args:
+        credentials: The Webin account.
+
+    Raises:
+        SetupError: If the user name or password cannot be encoded as
+            UTF-8 (e.g. an environment variable set with bytes that are
+            not text in this locale).
+    """
+    for label, value in (
+        ("user name", credentials.username),
+        ("password", credentials.password),
+    ):
+        try:
+            value.encode("utf-8")
+        except UnicodeEncodeError:
+            raise SetupError(
+                f"The Webin {label} contains bytes that are not valid "
+                "text; set it again as plain UTF-8 text."
+            ) from None
 
 
 def execute(
@@ -566,83 +838,140 @@ def execute(
     retries: int = 1,
     backend_version: str | None = None,
     tool_version: str = __version__,
-    on_archive: Callable[[Path], None] | None = None,
-    on_start: Callable[[ReadTask], None] | None = None,
+    on_ready: Callable[[Path | None], None] | None = None,
+    on_start: Callable[[WebinCliTask], None] | None = None,
     on_result: Callable[[TaskResult], None] | None = None,
+    on_warning: Callable[[str], None] | None = None,
 ) -> RunOutcome:
-    """Run the planned rows and write the ledger and report.
+    """Run the planned rows, then update the ledger and write the report.
 
-    Callbacks run on the calling thread. If ``on_result`` raises, the
-    run is cancelled as described in
-    :func:`~ena_bulk_webincli.core.engine.run_tasks`.
+    The previous ``results.tsv`` and ``report.md`` are copied to
+    ``history/`` before anything is written. From then on every write
+    of the ledger is complete and atomic, so it is always either the
+    previous one or a complete new one. Callbacks run on the calling
+    thread; if ``on_result`` raises, the run is cancelled as described
+    in :func:`~ena_bulk_webincli.core.engine.run_tasks`, the files are
+    written and the exception is re-raised. Further Ctrl-C presses
+    while the files are written do not stop the writing.
 
     Args:
         plan: The plan from :func:`plan_run`.
-        settings: Webin-CLI settings for ``plan.environment``; may be
-            None only when there is nothing to run.
+        settings: Webin-CLI settings for ``plan.environment`` (its
+            ``timeout`` limits each row); may be None only when there
+            is nothing to run.
         jobs: Maximum number of rows run at once.
         retries: Extra attempts for a row that failed in a way worth
             retrying.
         backend_version: Webin-CLI version, for the report.
         tool_version: This tool's version, for the report.
-        on_archive: Called with the history directory if earlier
-            reports were moved there.
+        on_ready: Called once before any row starts, with the history
+            directory the previous results were copied to (or None).
         on_start: Called with each task as it starts.
         on_result: Called with each row's final result.
+        on_warning: Called (once) if the ledger cannot be updated
+            during the run.
 
     Returns:
-        The results and where they were written.
+        The results and where they were written. Check
+        ``ledger_error`` and ``report_error``.
 
     Raises:
         ValueError: If ``settings`` is missing or for another service.
+        SetupError: If the credentials cannot be passed on, the
+            previous results cannot be copied to history, or the ledger
+            cannot be written before the first row starts; nothing has
+            been sent then.
     """
     if plan.to_run and settings is None:
         raise ValueError("settings are required when rows are to be run.")
-    if settings is not None and settings.environment != plan.environment:
-        raise ValueError("settings are for a different service.")
+    if settings is not None:
+        if settings.environment != plan.environment:
+            raise ValueError("settings are for a different service.")
+        check_credentials(settings.credentials)
     layout = plan.prepared.layout
     started = datetime.now().astimezone()
     clock = time.monotonic()
     archived = archive_previous(layout, started)
-    if archived is not None and on_archive is not None:
-        on_archive(archived)
     known: dict[int, TaskResult] = dict(plan.decided)
-    order = [row.number for row in plan.prepared.rows]
+    rows = {row.number: row for row in plan.prepared.rows}
     numbers = {row.name: row.number for row in plan.to_run}
+    warned: list[str] = []
 
     def snapshot() -> list[TaskResult]:
-        """Return the known results in sheet order."""
-        return [known[number] for number in order if number in known]
+        """Return this run's known results in sheet order."""
+        return [known[number] for number in rows if number in known]
+
+    def save() -> None:
+        """Merge this run's results into the record and write it."""
+        merged = merge_results(plan.records, snapshot())
+        write_ledger(layout.results, merged.values())
 
     def record(result: TaskResult) -> TaskResult:
-        """Stamp a result with its service and row and remember it."""
-        row = result.row if result.row is not None else numbers[result.alias]
+        """Stamp a result with service, row and fingerprint."""
+        number = result.row if result.row in rows else numbers[result.alias]
         stamped = dataclasses.replace(
-            result, environment=plan.environment, row=row
+            result,
+            environment=plan.environment,
+            row=number,
+            fingerprint=rows[number].fingerprint,
         )
-        known[row] = stamped
+        known[number] = stamped
         return stamped
 
     def handle(result: TaskResult) -> None:
         """Record a finished row, save the ledger, tell the caller."""
         stamped = record(result)
-        with contextlib.suppress(OSError):
-            write_ledger(layout.results, snapshot())
+        try:
+            save()
+        except OSError as exc:
+            if not warned:
+                warned.append(str(exc))
+                if on_warning is not None:
+                    on_warning(
+                        f"Could not update {layout.results}: {exc}. "
+                        "Carrying on; it will be written at the end."
+                    )
         if on_result is not None:
             on_result(stamped)
 
     def started_task(task: Task) -> None:
         """Pass a started task on to the caller."""
-        if on_start is not None and isinstance(task, ReadTask):
+        if on_start is not None and isinstance(task, WebinCliTask):
             on_start(task)
 
-    write_ledger(layout.results, snapshot())
-    tasks = (
-        [_task(plan, settings, row) for row in plan.to_run]
-        if settings is not None
-        else []
-    )
+    def finish(wall_time: float, interrupted: bool) -> RunOutcome:
+        """Write ledger and report independently; describe the run."""
+        info = dataclasses.replace(
+            _info(plan, started, wall_time, jobs, tool_version),
+            backend_version=backend_version,
+            interrupted=interrupted,
+        )
+        results = snapshot()
+        ledger_error = _attempt(save)
+        report_error = _attempt(
+            lambda: write_report(layout.report, info, results)
+        )
+        return RunOutcome(
+            info=info,
+            results=tuple(results),
+            summary=summarise(results, info.wall_time),
+            ledger=layout.results,
+            report=layout.report,
+            archived=archived,
+            ledger_error=ledger_error,
+            report_error=report_error,
+        )
+
+    if on_ready is not None:
+        on_ready(archived)
     try:
+        tasks = [_task(plan, settings, row) for row in plan.to_run]
+        try:
+            save()
+        except OSError as exc:
+            raise SetupError(
+                f"Cannot write {layout.results}: {exc}. Nothing was sent."
+            ) from exc
         run = run_tasks(
             tasks,
             jobs=jobs,
@@ -654,40 +983,50 @@ def execute(
     except BaseException:
         for row in plan.to_run:
             known.setdefault(row.number, _stopped(row, plan.environment))
-        info = _info(
-            plan, started, time.monotonic() - clock, jobs, tool_version
-        )
-        info = dataclasses.replace(
-            info, backend_version=backend_version, interrupted=True
-        )
-        with contextlib.suppress(Exception):
-            write_ledger(layout.results, snapshot())
-            write_report(layout.report, info, snapshot())
+        _shielded(lambda: finish(time.monotonic() - clock, True))
         raise
     for result in run.results:
-        if result.row is None or result.row not in known:
+        if result.row not in known:
             record(result)
-    info = dataclasses.replace(
-        _info(plan, started, run.wall_time, jobs, tool_version),
-        backend_version=backend_version,
-        interrupted=run.interrupted,
-    )
-    results = snapshot()
-    write_ledger(layout.results, results)
-    write_report(layout.report, info, results)
-    return RunOutcome(
-        info=info,
-        results=tuple(results),
-        summary=summarise(results, info.wall_time),
-        ledger=layout.results,
-        report=layout.report,
-        archived=archived,
-    )
+    return _shielded(lambda: finish(run.wall_time, run.interrupted))
+
+
+def _attempt(action: Callable[[], None]) -> str | None:
+    """Run a write, reporting failure instead of raising.
+
+    Args:
+        action: The write.
+
+    Returns:
+        None on success, else the error message.
+    """
+    try:
+        action()
+    except OSError as exc:
+        return str(exc)
+    return None
+
+
+def _shielded[T](action: Callable[[], T]) -> T:
+    """Run an action to completion despite repeated Ctrl-C.
+
+    The action must be safe to repeat: it is started again from the
+    beginning after each ``KeyboardInterrupt``.
+
+    Args:
+        action: What to do.
+
+    Returns:
+        The action's result.
+    """
+    while True:
+        with contextlib.suppress(KeyboardInterrupt):
+            return action()
 
 
 def _task(
-    plan: RunPlan, settings: WebinCliSettings, row: CheckedRow
-) -> ReadTask:
+    plan: RunPlan, settings: WebinCliSettings | None, row: CheckedRow
+) -> WebinCliTask:
     """Build the task for one row.
 
     Args:
@@ -697,19 +1036,25 @@ def _task(
 
     Returns:
         The task, with its own Webin-CLI output directory and log.
+
+    Raises:
+        ValueError: If the row or settings are not ready to run.
     """
-    if row.name is None or row.manifest is None:  # pragma: no cover
+    if (
+        settings is None or row.name is None or row.manifest is None
+    ):  # pragma: no cover
         raise ValueError(f"row {row.number} is not ready to run.")
     layout = plan.prepared.layout
-    return ReadTask(
+    return WebinCliTask(
         settings,
         plan.mode,
         alias=row.name,
-        row=row.number,
         manifest=row.manifest,
         input_dir=plan.prepared.data_dir,
         output_dir=layout.webin_dir(plan.environment, row.name),
         log_path=layout.log(plan.environment, row.name),
+        row=row.number,
+        object_type=OBJECT_TYPE,
     )
 
 
@@ -731,6 +1076,7 @@ def _stopped(row: CheckedRow, environment: Environment) -> TaskResult:
         attempts=0,
         row=row.number,
         environment=environment,
+        fingerprint=row.fingerprint,
     )
 
 

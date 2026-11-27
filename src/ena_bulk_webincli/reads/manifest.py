@@ -9,9 +9,13 @@ from pathlib import Path
 
 from ena_bulk_webincli.reads.model import ReadRow
 
-# Webin-CLI 11 replaces every character matching [^a-zA-Z0-9-_\.] in the
-# manifest NAME with "_" to name its output directory.
+# Webin-CLI 11 (WebinCli.getSafeOutputDir) names a submission's output
+# directory from the manifest NAME in four steps, mirrored here.
 _UNSAFE = re.compile(r"[^a-zA-Z0-9\-_.]")
+_RUNS = re.compile(r"_+")
+_LEADING = re.compile(r"^_+(?=[^_])")
+_TRAILING = re.compile(r"(?<=[^_])_+$")
+_CONTROL = re.compile(r"[\x00-\x1f\x7f-\x9f]")
 
 
 def safe_name(name: str) -> str:
@@ -25,9 +29,12 @@ def safe_name(name: str) -> str:
 
     Returns:
         The name with every character other than ASCII letters, digits,
-        ``-``, ``_`` and ``.`` replaced by ``_``.
+        ``-``, ``_`` and ``.`` replaced by ``_``, runs of ``_``
+        collapsed to one, and leading and trailing ``_`` removed unless
+        nothing else is left.
     """
-    return _UNSAFE.sub("_", name)
+    safe = _RUNS.sub("_", _UNSAFE.sub("_", name))
+    return _TRAILING.sub("", _LEADING.sub("", safe))
 
 
 def _check_value(label: str, value: str) -> None:
@@ -38,10 +45,11 @@ def _check_value(label: str, value: str) -> None:
         value: Value to check.
 
     Raises:
-        ValueError: If the value contains a tab or line break.
+        ValueError: If the value contains a control character such as
+            a tab or line break.
     """
-    if re.search(r"[\t\r\n]", value):
-        msg = f"{label} {value!r} contains a tab or line break"
+    if _CONTROL.search(value):
+        msg = f"{label} {value!r} contains a control character"
         raise ValueError(msg)
 
 
@@ -62,7 +70,7 @@ def render_manifest(
         the sheet. Every line ends with a newline.
 
     Raises:
-        ValueError: If an override contains a tab or line break.
+        ValueError: If an override contains a control character.
     """
     if study is not None:
         _check_value("STUDY", study)
@@ -97,7 +105,7 @@ def write_manifest(
         Path of the written file, ``<directory>/<safe_name>.txt``.
 
     Raises:
-        ValueError: If an override contains a tab or line break.
+        ValueError: If an override contains a control character.
     """
     text = render_manifest(row, study=study, sample=sample)
     directory.mkdir(parents=True, exist_ok=True)

@@ -3,8 +3,10 @@ import getpass
 import hashlib
 import io
 import os
-import re
 import signal
+import subprocess
+import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -17,8 +19,6 @@ from ena_bulk_webincli.core.ledger import read_ledger
 from ena_bulk_webincli.core.task import Status
 from ena_bulk_webincli.reads import workflow
 from tests.reads.test_workflow import make_sheet
-
-ANSI = re.compile(r"\x1b\[")
 
 
 @pytest.fixture
@@ -41,7 +41,9 @@ def env(fake_webin, monkeypatch):
 
 def run(runner, *args):
     result = runner.invoke(cli.app, [str(a) for a in args])
-    assert not ANSI.search(result.output), "control codes in output"
+    # rich itself emits no escapes here (not a terminal), so any ESC
+    # would have come unfiltered from the sheet or from Webin-CLI.
+    assert "\x1b" not in result.output, "control characters in output"
     return result
 
 
@@ -50,11 +52,16 @@ def runs(fake):
     return [c for c in fake.invocations() if "-version" not in c["argv"]]
 
 
-def ledger_statuses(out):
+def ledger_statuses(out, environment=Environment.TEST):
     return {
         alias: result.status
-        for (_, alias), result in read_ledger(out / "results.tsv").items()
+        for (_, alias, env), result in read_ledger(out / "results.tsv").items()
+        if env is environment
     }
+
+
+def ledger_record(out, alias, environment=Environment.TEST):
+    return read_ledger(out / "results.tsv")[("reads", alias, environment)]
 
 
 def output_dir_of(call):
@@ -106,8 +113,8 @@ def test_cli_check_all_ok(runner, env, tmp_path):
     for name in ("WEBIN_USERNAME", "WEBIN_PASSWORD", "WEBIN_CLI_JAR"):
         os.environ.pop(name)
     sheet = make_sheet(tmp_path / "data", ["s1", "s2"])
-    out = tmp_path / "out"
-    result = run(runner, "check", sheet, "--out", out)
+    out = tmp_path / "data" / "webin-runs" / "reads"
+    result = run(runner, "check", sheet)
     assert result.exit_code == 0, result.output
     assert "2 of 2 rows passed" in result.stdout
     assert "s1_1.fastq.gz" in result.stdout
@@ -167,11 +174,10 @@ def test_cli_validate_happy_path(runner, env, tmp_path):
     out = tmp_path / "out"
     result = run(runner, "validate", sheet, "--out", out, "-j", 2)
     assert result.exit_code == 0, result.output
-    assert ledger_statuses(out) == dict.fromkeys(
+    assert ledger_statuses(out, Environment.PRODUCTION) == dict.fromkeys(
         ["s1", "s2", "s3"], Status.VALIDATED
     )
-    ledger = read_ledger(out / "results.tsv")
-    assert {r.environment for r in ledger.values()} == {Environment.PRODUCTION}
+    assert ledger_statuses(out, Environment.TEST) == {}
     calls = runs(env)
     assert len(calls) == 3
     assert not any("-test" in c["argv"] for c in calls)
@@ -182,6 +188,8 @@ def test_cli_validate_happy_path(runner, env, tmp_path):
     assert "3 of 3 rows valid" in result.stdout
     assert str(out / "report.md") in result.stdout
     assert "validate on ENA PRODUCTION" in result.stderr
+    assert "SUBMITTING" not in result.stderr
+    assert "unless --test is given" in result.stderr
     assert "Webin-CLI 11.0.0" in result.stderr
     assert "VALIDATED" in result.stderr
     assert (out / "report.md").is_file()
@@ -205,12 +213,11 @@ def test_cli_submit_test_happy_path(runner, env, tmp_path):
     out = tmp_path / "out"
     result = run(runner, "submit", sheet, "--test", "--out", out)
     assert result.exit_code == 0, result.output
-    ledger = read_ledger(out / "results.tsv")
-    assert ledger[("reads", "s1")].accessions == {
+    assert ledger_record(out, "s1").accessions == {
         "experiment": "ERX1",
         "run": "ERR1",
     }
-    assert ledger[("reads", "s2")].status is Status.SUBMITTED
+    assert ledger_record(out, "s2").status is Status.SUBMITTED
     report = (out / "report.md").read_text()
     assert "ERR1" in report and "ERX2" in report
     assert "TEST" in report
@@ -259,9 +266,8 @@ def test_cli_mixed_outcomes(runner, env, tmp_path):
         "flaky": Status.VALIDATED,
         "nofile": Status.PREFLIGHT_FAILED,
     }
-    ledger = read_ledger(out / "results.tsv")
-    assert ledger[("reads", "server")].attempts == 2
-    assert ledger[("reads", "invalid")].attempts == 1
+    assert ledger_record(out, "server").attempts == 2
+    assert ledger_record(out, "invalid").attempts == 1
     names = [c["name"] for c in runs(env)]
     assert sorted(names) == [
         "flaky",
@@ -278,7 +284,7 @@ def test_cli_mixed_outcomes(runner, env, tmp_path):
     assert "not found" in report
     assert "Rows not done (3)" in result.stdout
     assert "Bad base in read 7" in result.stdout
-    assert "--resume" in result.stdout
+    assert "run the same command again" in result.stdout
 
 
 def test_cli_all_rows_fail_locally(runner, env, tmp_path, monkeypatch):
@@ -290,72 +296,11 @@ def test_cli_all_rows_fail_locally(runner, env, tmp_path, monkeypatch):
     result = run(runner, "submit", sheet, "--production", "--out", out)
     assert result.exit_code == 1
     assert runs(env) == []
-    assert set(ledger_statuses(out).values()) == {Status.PREFLIGHT_FAILED}
+    assert set(ledger_statuses(out, Environment.PRODUCTION).values()) == {
+        Status.PREFLIGHT_FAILED
+    }
     assert (out / "report.md").is_file()
     assert "not needed" in result.stderr
-
-
-def test_cli_resume_skips_done_rows(runner, env, tmp_path):
-    """--resume reruns only unfinished rows and archives old reports."""
-    env.set_scenarios({"b": "validation_error", "*": "ok"})
-    sheet = make_sheet(tmp_path, ["a", "b", "c"])
-    out = tmp_path / "out"
-    first = run(runner, "submit", sheet, "--test", "--out", out)
-    assert first.exit_code == 1
-    assert len(runs(env)) == 3
-    env.set_scenarios({"*": "ok"})
-    second = run(runner, "submit", sheet, "--test", "--out", out, "--resume")
-    assert second.exit_code == 0, second.output
-    calls = runs(env)
-    assert [c["name"] for c in calls[3:]] == ["b"]
-    assert ledger_statuses(out) == {
-        "a": Status.SKIPPED,
-        "b": Status.SUBMITTED,
-        "c": Status.SKIPPED,
-    }
-    ledger = read_ledger(out / "results.tsv")
-    assert ledger[("reads", "a")].accessions["run"] == "ERR0000001"
-    [archive] = list((out / "history").iterdir())
-    assert (archive / "results.tsv").is_file()
-    assert "moved to" in second.stderr
-    assert "SKIPPED" in second.stderr
-
-
-def test_cli_resume_not_across_services(runner, env, tmp_path):
-    """A TEST submission never makes a PRODUCTION one look done."""
-    sheet = make_sheet(tmp_path, ["a", "b"])
-    out = tmp_path / "out"
-    assert run(runner, "submit", sheet, "--test", "-o", out).exit_code == 0
-    test_dirs = {output_dir_of(c) for c in runs(env)}
-    result = run(
-        runner, "submit", sheet, "--production", "-o", out, "--resume"
-    )
-    assert result.exit_code == 0, result.output
-    calls = runs(env)
-    assert len(calls) == 4
-    production_dirs = {output_dir_of(c) for c in calls[2:]}
-    assert not production_dirs & test_dirs
-    assert all("/webin/production/" in d for d in production_dirs)
-    assert all("/webin/test/" in d for d in test_dirs)
-    ledger = read_ledger(out / "results.tsv")
-    assert {r.status for r in ledger.values()} == {Status.SUBMITTED}
-    assert {r.environment for r in ledger.values()} == {Environment.PRODUCTION}
-    assert (out / "logs" / "test" / "a.log").is_file()
-    assert (out / "logs" / "production" / "a.log").is_file()
-
-
-def test_cli_rerun_archives_history(runner, env, tmp_path):
-    """Without --resume earlier reports are moved to history/."""
-    sheet = make_sheet(tmp_path, ["a"])
-    out = tmp_path / "out"
-    run(runner, "validate", sheet, "--test", "-o", out)
-    first_report = (out / "report.md").read_text()
-    result = run(runner, "validate", sheet, "--test", "-o", out)
-    assert result.exit_code == 0
-    [archive] = list((out / "history").iterdir())
-    assert (archive / "report.md").read_text() == first_report
-    assert str(archive) in result.stderr
-    assert len(runs(env)) == 2
 
 
 @pytest.mark.parametrize("flags", [[], ["--test", "--production"]])
@@ -457,8 +402,9 @@ def test_cli_explicit_jar(runner, env, tmp_path, monkeypatch):
     [
         ["--java-mem", "lots"],
         ["--jobs", "0"],
-        ["--retries", "-1"],
-        ["--timeout", "0"],
+        ["--retries", "1"],
+        ["--timeout", "10"],
+        ["--resume"],
     ],
 )
 def test_cli_bad_options(runner, env, tmp_path, args):
@@ -483,8 +429,6 @@ def test_cli_passes_backend_options(runner, env, tmp_path):
         "--center-name",
         "My Centre",
         "--ascp",
-        "--timeout",
-        "60",
     )
     assert result.exit_code == 0, result.output
     [call] = runs(env)
@@ -501,34 +445,6 @@ def test_cli_resource_warnings(runner, env, tmp_path, monkeypatch):
     assert result.exit_code == 0, result.output
     assert "--jobs 17 is a lot" in result.stderr
     assert "more than this machine's" in result.stderr
-
-
-def test_cli_timeout_marks_row_failed(runner, env, tmp_path):
-    """A row exceeding --timeout fails; the others are unaffected."""
-    env.set_scenarios({"slow": "hang", "*": "ok"})
-    sheet = make_sheet(tmp_path, ["slow", "fast"])
-    out = tmp_path / "out"
-    result = run(
-        runner,
-        "validate",
-        sheet,
-        "-o",
-        out,
-        "--timeout",
-        "1",
-        "--retries",
-        "0",
-    )
-    assert result.exit_code == 1
-    assert ledger_statuses(out) == {
-        "slow": Status.FAILED,
-        "fast": Status.VALIDATED,
-    }
-
-
-# ---------------------------------------------------------------------------
-# Interruption
-# ---------------------------------------------------------------------------
 
 
 def test_cli_interrupt_writes_reports_and_exits_130(
@@ -557,7 +473,7 @@ def test_cli_interrupt_writes_reports_and_exits_130(
     }
     assert "interrupted" in (out / "report.md").read_text()
     assert "interrupted by Ctrl-C" in result.stdout
-    assert "--resume" in result.stdout
+    assert "Run the same command again to carry on" in result.stdout
 
 
 def test_cli_sigterm_exits_143(runner, env, tmp_path, monkeypatch):
@@ -646,7 +562,7 @@ def test_cli_rows_run_in_parallel(runner, env, tmp_path):
     summed = sum(c["end"] - c["start"] for c in calls)
     assert wall < summed * 0.6
     assert len({output_dir_of(c) for c in calls}) == 8
-    assert "speed-up" in result.stdout
+    assert "faster than running one at a time" in result.stdout
 
 
 @pytest.mark.slow
@@ -662,7 +578,11 @@ def test_cli_rows_run_one_at_a_time_with_one_job(runner, env, tmp_path):
 
 
 def test_cli_password_never_written_or_shown(runner, env, tmp_path):
-    """The password appears in no file under --out, no output, no argv."""
+    """The password is in nothing this tool writes or prints, nor argv.
+
+    Webin-CLI's own folder (webin/) is excluded: only the fake's
+    artificial leak scenario writes the password there.
+    """
     env.set_scenarios(
         {
             "ok": "ok",
@@ -680,7 +600,8 @@ def test_cli_password_never_written_or_shown(runner, env, tmp_path):
     outputs = []
     for args in (
         ["validate", sheet, "--test"],
-        ["submit", sheet, "--test", "--resume"],
+        ["submit", sheet, "--test"],
+        ["submit", sheet, "--test"],
         ["submit", sheet, "--production"],
     ):
         result = run(runner, *args, "-o", out)
@@ -688,8 +609,16 @@ def test_cli_password_never_written_or_shown(runner, env, tmp_path):
         outputs.append(result.stdout + result.stderr)
     secret = env.password
     assert all(secret not in text for text in outputs)
-    files = [p for p in out.rglob("*") if p.is_file()]
-    assert len(files) > 20
+    files = [
+        p
+        for p in out.rglob("*")
+        if p.is_file() and not p.is_relative_to(out / "webin")
+    ]
+    kinds = {p.relative_to(out).parts[0] for p in files}
+    assert {"logs", "manifests", "history", "results.tsv", "report.md"} <= (
+        kinds
+    )
+    assert len(files) > 15
     for path in files:
         assert secret.encode() not in path.read_bytes(), path
     assert not any(c["password_in_argv"] for c in env.invocations())
@@ -856,13 +785,370 @@ def test_cli_stdin_is_tty_without_stdin(monkeypatch):
     assert cli._stdin_is_tty() is False
 
 
-def test_cli_validate_bad_ledger_on_resume(runner, env, tmp_path):
-    """An unreadable earlier ledger stops --resume with exit 2."""
+def test_cli_bad_ledger_is_never_overwritten(runner, env, tmp_path):
+    """An unreadable earlier ledger stops the run with exit 2."""
     sheet = make_sheet(tmp_path, ["a"])
     out = tmp_path / "out"
     out.mkdir()
     (out / "results.tsv").write_text("garbage\n")
-    result = run(runner, "validate", sheet, "-o", out, "--resume")
+    result = run(runner, "validate", sheet, "-o", out)
     assert result.exit_code == 2
-    assert "--resume" in result.stderr
+    assert "never overwritten" in result.stderr
+    assert (out / "results.tsv").read_text() == "garbage\n"
     assert runs(env) == []
+
+
+# ---------------------------------------------------------------------------
+# The cumulative record: carrying on where the last run stopped
+# ---------------------------------------------------------------------------
+
+
+def test_cli_submit_validate_submit_sends_nothing_twice(runner, env, tmp_path):
+    """(i) submit, validate, submit on TEST: one submission, all recorded."""
+    sheet = make_sheet(tmp_path, ["a", "b"])
+    out = tmp_path / "out"
+    first = run(runner, "submit", sheet, "--test", "-o", out)
+    assert first.exit_code == 0, first.output
+    assert len(runs(env)) == 2
+    validate = run(runner, "validate", sheet, "--test", "-o", out)
+    assert validate.exit_code == 0, validate.output
+    again = run(runner, "submit", sheet, "--test", "-o", out)
+    assert again.exit_code == 0, again.output
+    assert len(runs(env)) == 2
+    assert ledger_statuses(out) == {
+        "a": Status.SUBMITTED,
+        "b": Status.SUBMITTED,
+    }
+    assert ledger_record(out, "a").accessions["run"] == "ERR0000001"
+    report = (out / "report.md").read_text()
+    assert "### Skipped (2)" in report
+    assert report.count("ERR0000001") == 2
+    assert "SKIPPED" in again.stderr
+    assert "ERR0000001" in again.stderr
+
+
+def test_cli_submit_twice_sends_once(runner, env, tmp_path):
+    """(ii) A second identical submit sends nothing and exits 0."""
+    sheet = make_sheet(tmp_path, ["a"])
+    out = tmp_path / "out"
+    assert run(runner, "submit", sheet, "--test", "-o", out).exit_code == 0
+    ledger = (out / "results.tsv").read_text()
+    second = run(runner, "submit", sheet, "--test", "-o", out)
+    assert second.exit_code == 0, second.output
+    assert len(runs(env)) == 1
+    assert (out / "results.tsv").read_text() == ledger
+    assert "Webin-CLI not needed" in second.stderr
+
+
+def test_cli_test_production_test_keeps_both_services(runner, env, tmp_path):
+    """(iii) Both services' accessions are kept; nothing is re-sent."""
+    env.set_scenarios({"*": {"outcome": "ok", "accessions": {"run": "ERR_T"}}})
+    sheet = make_sheet(tmp_path, ["a", "b"])
+    out = tmp_path / "out"
+    assert run(runner, "submit", sheet, "--test", "-o", out).exit_code == 0
+    test_dirs = {output_dir_of(c) for c in runs(env)}
+    env.set_scenarios({"*": {"outcome": "ok", "accessions": {"run": "ERR_P"}}})
+    production = run(runner, "submit", sheet, "--production", "-o", out)
+    assert production.exit_code == 0, production.output
+    assert len(runs(env)) == 4
+    production_dirs = {output_dir_of(c) for c in runs(env)[2:]}
+    assert not production_dirs & test_dirs
+    assert all("/webin/production/" in d for d in production_dirs)
+    assert all("/webin/test/" in d for d in test_dirs)
+    third = run(runner, "submit", sheet, "--test", "-o", out)
+    assert third.exit_code == 0, third.output
+    assert len(runs(env)) == 4
+    assert ledger_record(out, "a").accessions == {"run": "ERR_T"}
+    assert ledger_record(out, "a", Environment.PRODUCTION).accessions == {
+        "run": "ERR_P"
+    }
+    assert len(read_ledger(out / "results.tsv")) == 4
+    assert (out / "logs" / "test" / "a.log").is_file()
+    assert (out / "logs" / "production" / "a.log").is_file()
+
+
+def test_cli_same_sheet_name_in_two_folders(runner, env, tmp_path):
+    """(iv) Two reads.tsv in different folders never share a record."""
+    one = make_sheet(tmp_path / "one", ["a"])
+    two = make_sheet(tmp_path / "two", ["a"])
+    assert run(runner, "submit", one, "--test").exit_code == 0
+    result = run(runner, "submit", two, "--test")
+    assert result.exit_code == 0, result.output
+    assert len(runs(env)) == 2
+    for folder in ("one", "two"):
+        out = tmp_path / folder / "webin-runs" / "reads"
+        assert ledger_statuses(out) == {"a": Status.SUBMITTED}
+
+
+def touch_later(path):
+    info = path.stat()
+    os.utime(path, ns=(info.st_atime_ns, info.st_mtime_ns + 10**9))
+
+
+def test_cli_edited_rows(runner, env, tmp_path):
+    """(v) Edited validated rows are validated again; submitted are not."""
+    sheet = make_sheet(tmp_path, ["val", "sub", "same"])
+    out = tmp_path / "out"
+    assert run(runner, "validate", sheet, "--test", "-o", out).exit_code == 0
+    assert run(runner, "validate", sheet, "--test", "-o", out).exit_code == 0
+    assert len(runs(env)) == 3
+    touch_later(tmp_path / "val_1.fastq.gz")
+    result = run(runner, "validate", sheet, "--test", "-o", out)
+    assert result.exit_code == 0
+    assert [c["name"] for c in runs(env)[3:]] == ["val"]
+    rerun = run(runner, "validate", sheet, "--test", "-o", out, "--rerun")
+    assert rerun.exit_code == 0
+    assert len(runs(env)) == 7
+    sub_sheet = make_sheet(tmp_path / "s", ["sub"])
+    sub_out = tmp_path / "sub-out"
+    assert (
+        run(runner, "submit", sub_sheet, "--test", "-o", sub_out).exit_code
+        == 0
+    )
+    touch_later(tmp_path / "s" / "sub_2.fastq.gz")
+    flagged = run(runner, "submit", sub_sheet, "--test", "-o", sub_out)
+    assert flagged.exit_code == 0, flagged.output
+    assert len(runs(env)) == 8
+    assert "Needs your attention (1)" in flagged.stdout
+    assert "NOT sent again" in flagged.stdout
+    assert "NOT sent again" in flagged.stderr
+    report = (sub_out / "report.md").read_text()
+    assert "> **Attention: `sub` (sheet row 2).**" in report
+    assert "new experiment_name" in report
+    validate = run(runner, "validate", sub_sheet, "--test", "-o", sub_out)
+    assert validate.exit_code == 0
+    assert len(runs(env)) == 8
+
+
+def test_cli_unparsable_row_sharing_a_submitted_name(runner, env, tmp_path):
+    """(vi) An unreadable row named like a submitted one is separate."""
+    sheet = make_sheet(tmp_path, ["a"])
+    out = tmp_path / "out"
+    assert run(runner, "submit", sheet, "--test", "-o", out).exit_code == 0
+    make_sheet(tmp_path, ["a"], rows=[{"experiment_name": "a"}])
+    result = run(runner, "submit", sheet, "--test", "-o", out)
+    assert result.exit_code == 1
+    assert ledger_statuses(out) == {
+        "a": Status.SUBMITTED,
+        "row 3": Status.PREFLIGHT_FAILED,
+    }
+    assert ledger_record(out, "a").accessions["run"] == "ERR0000001"
+    report = (out / "report.md").read_text()
+    assert "`row 3` (sheet row 3)" in report
+    assert "experiment_name in the sheet: 'a'" in report
+    assert len(runs(env)) == 1
+
+
+def test_cli_failure_before_first_write_keeps_record(
+    runner, env, tmp_path, monkeypatch
+):
+    """(vii) A failure after planning leaves a complete record."""
+    sheet = make_sheet(tmp_path, ["a", "b"])
+    out = tmp_path / "out"
+    assert run(runner, "submit", sheet, "--test", "-o", out).exit_code == 0
+    make_sheet(tmp_path, ["a", "b", "c"])
+
+    def broken(*args, **kwargs):
+        raise RuntimeError("cannot build task")
+
+    monkeypatch.setattr(workflow, "WebinCliTask", broken)
+    result = runner.invoke(
+        cli.app, ["submit", str(sheet), "--test", "-o", str(out)]
+    )
+    assert result.exit_code == 1
+    assert isinstance(result.exception, RuntimeError)
+    assert ledger_statuses(out) == {
+        "a": Status.SUBMITTED,
+        "b": Status.SUBMITTED,
+        "c": Status.CANCELLED,
+    }
+    assert len(runs(env)) == 2
+
+
+def test_cli_concurrent_runs_on_one_out(runner, env, tmp_path):
+    """(viii) A second run on a locked output folder exits 2."""
+    sheet = make_sheet(tmp_path, ["a"])
+    out = tmp_path / "out"
+    with workflow.lock_output(out.resolve()):
+        for args in (
+            ["submit", sheet, "--test", "-o", out],
+            ["validate", sheet, "-o", out],
+            ["check", sheet, "-o", out],
+        ):
+            result = run(runner, *args)
+            assert result.exit_code == 2
+            assert "Another bulk-webincli run is using" in result.stderr
+    assert runs(env) == []
+    assert not (out / "results.tsv").exists()
+    assert run(runner, "submit", sheet, "--test", "-o", out).exit_code == 0
+
+
+def test_cli_subprocess_survives_two_rapid_ctrl_c(env, tmp_path):
+    """(ix) Two quick SIGINTs: exit 130 with ledger and report written."""
+    env.set_scenarios({"a": "ok", "*": "hang"})
+    sheet = make_sheet(tmp_path, ["a", "b", "c"])
+    out = tmp_path / "out"
+    proc = subprocess.Popen(
+        [
+            sys.executable,
+            "-c",
+            "from ena_bulk_webincli.cli import app; app()",
+            "submit",
+            str(sheet),
+            "--test",
+            "-o",
+            str(out),
+            "-j",
+            "3",
+        ],
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        for name in ("b", "c"):
+            env.wait_started(out / "webin" / "test" / name, timeout=30)
+        deadline = time.monotonic() + 30
+        while time.monotonic() < deadline:
+            if "\ta\t" in (out / "results.tsv").read_text():
+                break
+            time.sleep(0.05)
+        proc.send_signal(signal.SIGINT)
+        proc.send_signal(signal.SIGINT)
+        stdout, stderr = proc.communicate(timeout=60)
+    finally:
+        proc.kill()
+    assert proc.returncode == 130, stderr
+    assert ledger_statuses(out) == {
+        "a": Status.SUBMITTED,
+        "b": Status.CANCELLED,
+        "c": Status.CANCELLED,
+    }
+    assert "interrupted" in (out / "report.md").read_text()
+    killed = {c["name"] for c in runs(env) if c.get("killed")}
+    assert killed == {"b", "c"}
+    assert "Traceback" not in stderr
+    assert "interrupted by Ctrl-C" in stdout
+
+
+def test_cli_unencodable_password_exits_2(runner, env, tmp_path, monkeypatch):
+    """A password that is not valid text is refused before anything."""
+    monkeypatch.setenv("WEBIN_PASSWORD", "pw\udcff")
+    sheet = make_sheet(tmp_path, ["a"])
+    out = tmp_path / "out"
+    result = run(runner, "submit", sheet, "--test", "-o", out)
+    assert result.exit_code == 2
+    assert "password" in result.stderr
+    assert runs(env) == []
+    assert not (out / "results.tsv").exists()
+
+
+def test_cli_unwritable_ledger_prints_accessions(
+    runner, env, tmp_path, monkeypatch
+):
+    """If results.tsv cannot be saved, the accessions go to stdout."""
+    real = workflow.write_ledger
+    writes = []
+
+    def flaky_disk(path, results):
+        writes.append(1)
+        if len(writes) == 1:
+            real(path, results)
+        else:
+            raise OSError("disk full")
+
+    monkeypatch.setattr(workflow, "write_ledger", flaky_disk)
+    env.set_scenarios({"*": {"outcome": "ok", "accessions": {"run": "ERR42"}}})
+    sheet = make_sheet(tmp_path, ["a"])
+    out = tmp_path / "out"
+    result = run(runner, "submit", sheet, "--test", "-o", out)
+    assert result.exit_code == 1
+    assert "Could not write" in result.stderr
+    assert "disk full" in result.stderr
+    assert "row 2  a  run=ERR42" in result.stdout
+    assert (out / "report.md").is_file()
+
+
+def test_cli_unwritable_report_exits_1(runner, env, tmp_path, monkeypatch):
+    """A report that cannot be written is an error; the ledger is kept."""
+
+    def no_report(path, info, results):
+        raise OSError("read-only")
+
+    monkeypatch.setattr(workflow, "write_report", no_report)
+    sheet = make_sheet(tmp_path, ["a"])
+    out = tmp_path / "out"
+    result = run(runner, "submit", sheet, "--test", "-o", out)
+    assert result.exit_code == 1
+    assert "read-only" in result.stderr
+    assert ledger_statuses(out) == {"a": Status.SUBMITTED}
+
+
+@pytest.mark.parametrize("where", ["results.tsv", "history/x/reads.tsv"])
+def test_cli_sheet_inside_out_is_refused(runner, env, tmp_path, where):
+    """The sheet may not be one of the tool's own outputs."""
+    data = tmp_path / "data"
+    source = make_sheet(data, ["a"])
+    out = tmp_path / "out"
+    sheet = out / where
+    sheet.parent.mkdir(parents=True)
+    sheet.write_text(source.read_text())
+    for command in (["check"], ["validate"]):
+        result = run(runner, *command, sheet, "--data-dir", data, "-o", out)
+        assert result.exit_code == 2
+        assert "own output files" in result.stderr
+
+
+def test_cli_escape_sequences_from_webin_cli_are_neutralised(
+    runner, env, tmp_path
+):
+    """Control characters in Webin-CLI messages never reach the output."""
+    env.set_scenarios(
+        {"*": {"outcome": "user_error", "message": "\x1b]0;x\x07\x1b[2Jbad"}}
+    )
+    sheet = make_sheet(tmp_path, ["a"])
+    result = run(runner, "validate", sheet, "-o", tmp_path / "out")
+    assert result.exit_code == 1
+    assert "bad" in result.stdout
+
+
+def test_cli_only_the_first_signal_interrupts():
+    """A second signal during the clean-up is noted, not raised."""
+    with cli.interrupt_on_termination() as log:
+        with pytest.raises(KeyboardInterrupt):
+            signal.raise_signal(signal.SIGINT)
+        signal.raise_signal(signal.SIGINT)
+        signal.raise_signal(signal.SIGTERM)
+    assert log.received == signal.SIGINT
+    assert log.exit() == (130, "Ctrl-C")
+    assert signal.getsignal(signal.SIGINT) is signal.default_int_handler
+
+
+def test_cli_help_is_simple(runner):
+    """Main help lists the main commands first; options are grouped."""
+    main = run(runner, "--help").stdout
+    assert main.index("check") < main.index("Setup and testing")
+    assert main.index("Setup and testing") < main.index("fetch-jar")
+    submit = run(runner, "submit", "--help").stdout
+    for gone in ("--retries", "--timeout", "--resume", "--rerun"):
+        assert gone not in submit
+    assert submit.index("--jobs") < submit.index("Advanced")
+    assert submit.index("Advanced") < submit.index("--java-mem")
+    assert "new --out" in submit
+    validate = run(runner, "validate", "--help").stdout
+    assert "--rerun" in validate
+    assert "--resume" not in validate
+
+
+def test_cli_history_note_comes_before_rows(runner, env, tmp_path):
+    """The copy-to-history note is printed before the first row line."""
+    sheet = make_sheet(tmp_path, ["a"], rows=[{"experiment_name": "x"}])
+    out = tmp_path / "out"
+    run(runner, "validate", sheet, "--test", "-o", out)
+    result = run(runner, "validate", sheet, "--test", "-o", out)
+    err = result.stderr
+    assert "copied to" in err
+    assert err.index("copied to") < err.index("SKIPPED")
+    assert err.index("SKIPPED") < err.index("PREFLIGHT_FAILED")
+    assert "unless --test" not in err

@@ -5,9 +5,10 @@ pieces together: the work is done by
 :mod:`ena_bulk_webincli.reads.workflow` and everything shown is drawn
 by :mod:`ena_bulk_webincli.console`.
 
-Exit codes: 0 every row succeeded; 1 some row did not; 2 usage or
-setup error (nothing was sent); 130, 143 or 129 when interrupted by
-Ctrl-C, SIGTERM or SIGHUP (after writing the reports).
+Exit codes: 0 every row succeeded; 1 some row did not, or the results
+could not be saved; 2 usage or setup error (nothing was sent); 130, 143
+or 129 when interrupted by Ctrl-C, SIGTERM or SIGHUP (after writing the
+reports).
 """
 
 import contextlib
@@ -59,13 +60,21 @@ _SIGNAL_EXITS: dict[int, tuple[int, str]] = {
 if hasattr(signal, "SIGHUP"):  # pragma: no branch - not on Windows
     _SIGNAL_EXITS[signal.SIGHUP] = (129, "SIGHUP")
 
+ADVANCED = "Advanced"
+"""Help panel for options most users never need."""
+
+SETUP_PANEL = "Setup and testing"
+"""Help panel for commands that are not part of a submission."""
+
 app = typer.Typer(
     name="bulk-webincli",
     help=(
         "Validate and submit many read sets to ENA with Webin-CLI, one "
         "spreadsheet row per read set.\n\n"
         "Typical use: [bold]check[/] the sheet, [bold]validate[/] it, "
-        "[bold]submit --test[/], then [bold]submit --production[/]. "
+        "[bold]submit --test[/], then [bold]submit --production[/]. Run "
+        "a command again at any time: rows already done are skipped, "
+        "and results.tsv keeps every accession. "
         f"Credentials come from {USERNAME_ENV} and {PASSWORD_ENV}, or "
         "are asked for."
     ),
@@ -127,7 +136,7 @@ Out = Annotated[
         "--out",
         "-o",
         help="Folder for manifests, logs, results.tsv and report.md.",
-        show_default="./webin-runs/<sheet name>",
+        show_default="webin-runs/<sheet name> next to the sheet",
         file_okay=False,
     ),
 ]
@@ -143,18 +152,23 @@ JavaMem = Annotated[
         "--java-mem",
         help="Maximum Java heap per row, e.g. 512m or 2g.",
         callback=_java_mem,
+        rich_help_panel=ADVANCED,
     ),
 ]
 CenterName = Annotated[
     str | None,
     typer.Option(
-        "--center-name", help="Center name; for broker accounts only."
+        "--center-name",
+        help="Center name; for broker accounts only.",
+        rich_help_panel=ADVANCED,
     ),
 ]
 Ascp = Annotated[
     bool,
     typer.Option(
-        "--ascp", help="Upload with Aspera (ascp must be installed)."
+        "--ascp",
+        help="Upload with Aspera (ascp must be installed).",
+        rich_help_panel=ADVANCED,
     ),
 ]
 Jar = Annotated[
@@ -164,30 +178,7 @@ Jar = Annotated[
         help="Webin-CLI jar to use instead of the one from fetch-jar.",
         show_default=False,
         dir_okay=False,
-    ),
-]
-Resume = Annotated[
-    bool,
-    typer.Option(
-        "--resume",
-        help="Skip rows already done on the same service in --out.",
-    ),
-]
-Retries = Annotated[
-    int,
-    typer.Option(
-        "--retries",
-        min=0,
-        help="Extra attempts after a network or server error.",
-    ),
-]
-Timeout = Annotated[
-    float | None,
-    typer.Option(
-        "--timeout",
-        min=1,
-        help="Stop a row's Webin-CLI after this many seconds.",
-        show_default="no limit",
+        rich_help_panel=ADVANCED,
     ),
 ]
 
@@ -205,9 +196,7 @@ class _RunOptions:
         center_name: Optional center name.
         ascp: Use Aspera.
         jar: Explicit jar, or None.
-        resume: Skip done rows.
-        retries: Extra attempts.
-        timeout: Per-row time limit, or None.
+        rerun: Validate again rows validated before.
     """
 
     sheet: Path
@@ -218,9 +207,7 @@ class _RunOptions:
     center_name: str | None
     ascp: bool
     jar: Path | None
-    resume: bool
-    retries: int
-    timeout: float | None
+    rerun: bool = False
 
 
 # ---------------------------------------------------------------------------
@@ -276,7 +263,8 @@ def check(
     """
     ui = Ui()
     try:
-        prepared = workflow.prepare(sheet, data_dir=data_dir, out=out)
+        with workflow.lock_output(workflow.output_dir(sheet, out)):
+            prepared = workflow.prepare(sheet, data_dir=data_dir, out=out)
     except SetupError as exc:
         ui.error(str(exc))
         raise typer.Exit(EXIT_USAGE) from None
@@ -285,16 +273,20 @@ def check(
 
 
 @app.command(
-    epilog=(
-        "Example: bulk-webincli validate reads.tsv --test --jobs 8"
-        "  (rows are checked by ENA; nothing is submitted)"
-    ),
+    epilog="Example: bulk-webincli validate reads.tsv --test --jobs 8",
 )
 def validate(
     sheet: Sheet,
     test: Annotated[
         bool,
         typer.Option("--test", help="Validate against the ENA TEST service."),
+    ] = False,
+    rerun: Annotated[
+        bool,
+        typer.Option(
+            "--rerun",
+            help="Validate again rows that passed before and are unchanged.",
+        ),
     ] = False,
     data_dir: DataDir = None,
     out: Out = None,
@@ -303,13 +295,12 @@ def validate(
     center_name: CenterName = None,
     ascp: Ascp = False,
     jar: Jar = None,
-    resume: Resume = False,
-    retries: Retries = 1,
-    timeout: Timeout = None,
 ) -> None:
     """Have ENA validate every row with Webin-CLI; submits nothing.
 
-    Uses the PRODUCTION validation service unless --test is given.
+    Uses the PRODUCTION service unless --test is given (studies and
+    samples are registered separately on each service). Rows already
+    validated and unchanged, or already submitted, are skipped.
     """
     environment = Environment.TEST if test else Environment.PRODUCTION
     _run(
@@ -324,18 +315,13 @@ def validate(
             center_name,
             ascp,
             jar,
-            resume,
-            retries,
-            timeout,
+            rerun,
         ),
     )
 
 
 @app.command(
-    epilog=(
-        "Example: bulk-webincli submit reads.tsv --test, check report.md, "
-        "then: bulk-webincli submit reads.tsv --production --resume"
-    ),
+    epilog="Example: bulk-webincli submit reads.tsv --test",
 )
 def submit(
     sheet: Sheet,
@@ -360,13 +346,13 @@ def submit(
     center_name: CenterName = None,
     ascp: Ascp = False,
     jar: Jar = None,
-    resume: Resume = False,
-    retries: Retries = 1,
-    timeout: Timeout = None,
 ) -> None:
     """Submit every row to ENA with Webin-CLI.
 
-    Exactly one of --test or --production is required.
+    Exactly one of --test or --production is required. A row already
+    submitted to that service is never sent again, even if it changed;
+    to deposit changed data give the row a new experiment_name (or use
+    a new --out to start a completely fresh record).
     """
     if test == production:
         raise typer.BadParameter(
@@ -387,14 +373,15 @@ def submit(
             center_name,
             ascp,
             jar,
-            resume,
-            retries,
-            timeout,
         ),
     )
 
 
-@app.command("fetch-jar", epilog="Example: bulk-webincli fetch-jar")
+@app.command(
+    "fetch-jar",
+    epilog="Example: bulk-webincli fetch-jar",
+    rich_help_panel=SETUP_PANEL,
+)
 def fetch_jar_command(
     force: Annotated[
         bool,
@@ -425,6 +412,7 @@ def fetch_jar_command(
         "Example: bulk-webincli synth bench/ --samples 4 --size-mb 90 "
         "--study PRJEB12345 --sample ERS1234567"
     ),
+    rich_help_panel=SETUP_PANEL,
 )
 def synth(
     out_dir: Annotated[
@@ -548,7 +536,7 @@ def _credentials(ui: Ui) -> Credentials:
             asked for, or the user entered nothing.
     """
     try:
-        return Credentials.from_env()
+        credentials = Credentials.from_env()
     except CredentialsError as exc:
         if not _stdin_is_tty():
             ui.error(
@@ -557,11 +545,33 @@ def _credentials(ui: Ui) -> Credentials:
                 "the command in a terminal to be asked for them."
             )
             raise typer.Exit(EXIT_USAGE) from None
+        credentials = None
+    else:
+        _check_credentials(ui, credentials)
+        return credentials
     entered = ui.prompt_credentials(os.environ.get(USERNAME_ENV, "").strip())
     if not entered.username or not entered.password:
         ui.error("A Webin username and password are both required.")
         raise typer.Exit(EXIT_USAGE)
+    _check_credentials(ui, entered)
     return entered
+
+
+def _check_credentials(ui: Ui, credentials: Credentials) -> None:
+    """Refuse credentials that cannot be passed on to Webin-CLI.
+
+    Args:
+        ui: Where to report the problem.
+        credentials: The credentials.
+
+    Raises:
+        typer.Exit: With code 2 if they cannot be used.
+    """
+    try:
+        workflow.check_credentials(credentials)
+    except SetupError as exc:
+        ui.error(str(exc))
+        raise typer.Exit(EXIT_USAGE) from None
 
 
 def _backend(
@@ -595,7 +605,6 @@ def _backend(
         java_mem=options.java_mem,
         center_name=options.center_name,
         ascp=options.ascp,
-        timeout=options.timeout,
     )
     return settings, jar_version(jar, JAVA)
 
@@ -605,7 +614,8 @@ class SignalLog:
     """Which termination signal interrupted the run, if any.
 
     Attributes:
-        received: The first SIGTERM or SIGHUP caught, else None.
+        received: The first SIGINT, SIGTERM or SIGHUP caught, else
+            None.
     """
 
     received: int | None = None
@@ -622,14 +632,18 @@ class SignalLog:
 
 @contextlib.contextmanager
 def interrupt_on_termination() -> Iterator[SignalLog]:
-    """Treat SIGTERM and SIGHUP like Ctrl-C while the block runs.
+    """Turn Ctrl-C, SIGTERM and SIGHUP into one clean interruption.
 
     Batch systems stop jobs with SIGTERM and a lost terminal sends
     SIGHUP. Webin-CLI runs in its own process group, so without this
-    it would keep running unrecorded after the tool died. Raising
-    ``KeyboardInterrupt`` instead lets the engine cancel every running
-    Webin-CLI and the reports be written. The previous handlers are
-    restored afterwards. Outside the main thread nothing is changed.
+    it would keep running unrecorded after the tool died. The first of
+    these signals raises ``KeyboardInterrupt`` in the main thread, so
+    the engine cancels every running Webin-CLI and the reports are
+    written. Later signals are only noted: an impatient second Ctrl-C
+    must not break off the clean-up half way (the backend kills a
+    Webin-CLI that ignores the request after a grace period). The
+    previous handlers are restored afterwards. Outside the main thread
+    nothing is changed.
 
     Yields:
         A record of the signal received.
@@ -651,12 +665,10 @@ def interrupt_on_termination() -> Iterator[SignalLog]:
         """
         if log.received is None:
             log.received = signum
-        raise KeyboardInterrupt
+            raise KeyboardInterrupt
 
     previous = {
-        signum: signal.signal(signum, handler)
-        for signum in _SIGNAL_EXITS
-        if signum != signal.SIGINT
+        signum: signal.signal(signum, handler) for signum in _SIGNAL_EXITS
     }
     try:
         yield log
@@ -667,6 +679,9 @@ def interrupt_on_termination() -> Iterator[SignalLog]:
 
 def _run(mode: Mode, environment: Environment, options: _RunOptions) -> None:
     """Run ``validate`` or ``submit`` and exit with the right code.
+
+    The output directory is locked for the whole run, and SIGTERM and
+    SIGHUP are handled like Ctrl-C.
 
     Args:
         mode: Validate or submit.
@@ -681,7 +696,12 @@ def _run(mode: Mode, environment: Environment, options: _RunOptions) -> None:
         ui.warning(warning)
     with interrupt_on_termination() as signals:
         try:
-            code = _run_steps(ui, mode, environment, options, signals)
+            root = workflow.output_dir(options.sheet, options.out)
+            with workflow.lock_output(root):
+                code = _run_steps(ui, mode, environment, options, signals)
+        except SetupError as exc:
+            ui.error(str(exc))
+            code = EXIT_USAGE
         except KeyboardInterrupt:
             code, name = signals.exit()
             ui.error(f"Interrupted by {name}.")
@@ -695,7 +715,7 @@ def _run_steps(
     options: _RunOptions,
     signals: SignalLog,
 ) -> int:
-    """Do the work of :func:`_run`.
+    """Do the work of :func:`_run`, holding the output lock.
 
     Args:
         ui: The console.
@@ -706,17 +726,14 @@ def _run_steps(
 
     Returns:
         The exit code.
+
+    Raises:
+        SetupError: On a problem found before anything was written.
     """
-    try:
-        prepared = workflow.prepare(
-            options.sheet, data_dir=options.data_dir, out=options.out
-        )
-        plan = workflow.plan_run(
-            prepared, mode, environment, resume=options.resume
-        )
-    except SetupError as exc:
-        ui.error(str(exc))
-        return EXIT_USAGE
+    prepared = workflow.prepare(
+        options.sheet, data_dir=options.data_dir, out=options.out
+    )
+    plan = workflow.plan_run(prepared, mode, environment, rerun=options.rerun)
     settings: WebinCliSettings | None = None
     version: str | None = None
     if plan.to_run:
@@ -739,15 +756,26 @@ def _run_steps(
             plan,
             settings,
             jobs=options.jobs,
-            retries=options.retries,
             backend_version=version,
-            on_archive=ui.archived,
+            on_ready=display.ready,
             on_start=display.started,
             on_result=display.finished,
+            on_warning=ui.warning,
         )
+    stopped_by = signals.exit()[1] if outcome.info.interrupted else None
+    ui.summary(outcome, stopped_by=stopped_by)
+    code = EXIT_OK if outcome.summary.ok else EXIT_FAILED
+    if outcome.report_error is not None:
+        ui.error(f"Could not write {outcome.report}: {outcome.report_error}")
+        code = EXIT_FAILED
+    if outcome.ledger_error is not None:
+        ui.error(
+            f"Could not write {outcome.ledger}: {outcome.ledger_error}. "
+            "The accessions obtained in this run are printed below; keep "
+            "them."
+        )
+        ui.accessions(outcome)
+        code = EXIT_FAILED
     if outcome.info.interrupted:
-        code, name = signals.exit()
-        ui.summary(outcome, stopped_by=name)
-        return code
-    ui.summary(outcome, stopped_by=None)
-    return EXIT_OK if outcome.summary.ok else EXIT_FAILED
+        code = signals.exit()[0]
+    return code

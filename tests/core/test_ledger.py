@@ -9,7 +9,10 @@ from ena_bulk_webincli.core.ledger import (
     atomic_write_text,
     carry_forward,
     is_done,
+    ledger_key,
+    merge_results,
     read_ledger,
+    supersedes,
     write_ledger,
 )
 from ena_bulk_webincli.core.task import Status, TaskResult
@@ -31,6 +34,7 @@ def _values(**overrides: str) -> dict[str, str]:
         "status": "SUBMITTED",
         "original_status": "",
         "environment": "test",
+        "fingerprint": "",
         "accessions": "run=ERR1",
         "error": "",
         "notes": "",
@@ -72,6 +76,7 @@ def test_write_ledger_columns_and_formatting(tmp_path):
         "SUBMITTED",
         "",
         "test",
+        "",
         "experiment=ERX1;run=ERR1",
         "bad thing here | second",
         "note",
@@ -92,6 +97,7 @@ def test_write_ledger_round_trip(tmp_path):
             log_path=Path("/abs/a.log"),
             duration=2.5,
             row=2,
+            fingerprint="abc123",
         ),
         _result(
             "b",
@@ -105,14 +111,18 @@ def test_write_ledger_round_trip(tmp_path):
     ]
     write_ledger(path, results)
     back = read_ledger(path)
-    assert list(back) == [("reads", "a"), ("reads", "b"), ("sample", "a")]
-    assert back[("reads", "a")] == results[0]
-    assert back[("reads", "b")].retryable is False
-    assert back[("reads", "b")].errors == ["oops"]
-    assert back[("reads", "b")].attempts == 3
-    assert back[("reads", "b")].row is None
-    assert back[("reads", "b")].log_path is None
-    assert back[("sample", "a")] == results[2]
+    assert list(back) == [
+        ("reads", "a", TEST),
+        ("reads", "b", TEST),
+        ("sample", "a", None),
+    ]
+    assert back[("reads", "a", TEST)] == results[0]
+    assert back[("reads", "b", TEST)].retryable is False
+    assert back[("reads", "b", TEST)].errors == ["oops"]
+    assert back[("reads", "b", TEST)].attempts == 3
+    assert back[("reads", "b", TEST)].row is None
+    assert back[("reads", "b", TEST)].log_path is None
+    assert back[("sample", "a", None)] == results[2]
 
 
 def test_write_ledger_empty_results(tmp_path):
@@ -128,7 +138,7 @@ def test_write_ledger_replaces_atomically(tmp_path):
     path = tmp_path / "results.tsv"
     write_ledger(path, [_result("a")])
     write_ledger(path, [_result("b")])
-    assert list(read_ledger(path)) == [("reads", "b")]
+    assert list(read_ledger(path)) == [("reads", "b", TEST)]
     assert [p.name for p in tmp_path.iterdir()] == ["results.tsv"]
 
 
@@ -162,7 +172,7 @@ def test_read_ledger_column_order_and_extras(tmp_path):
         "\t".join(header) + "\r\n" + "\t".join(row) + "\r\n\n",
         encoding="utf-8",
     )
-    result = read_ledger(path)[("reads", "s1")]
+    result = read_ledger(path)[("reads", "s1", TEST)]
     assert result.status is Status.VALIDATED
     assert result.duration == 1.0
 
@@ -171,7 +181,48 @@ def test_read_ledger_last_duplicate_wins(tmp_path):
     """If an object appears twice the last line wins."""
     path = tmp_path / "r.tsv"
     write_ledger(path, [_result(status=Status.FAILED), _result()])
-    assert read_ledger(path)[("reads", "s1")].status is Status.SUBMITTED
+    assert read_ledger(path)[("reads", "s1", TEST)].status is Status.SUBMITTED
+    write_ledger(
+        path,
+        [_result(status=Status.FAILED), _result(status=Status.VALIDATED)],
+    )
+    assert read_ledger(path)[("reads", "s1", TEST)].status is Status.VALIDATED
+
+
+@pytest.mark.parametrize(
+    "later",
+    [
+        Status.VALIDATED,
+        Status.FAILED,
+        Status.PREFLIGHT_FAILED,
+        Status.CANCELLED,
+    ],
+)
+def test_read_ledger_duplicate_never_downgrades_submission(tmp_path, later):
+    """A later duplicate line never hides an earlier submission."""
+    path = tmp_path / "r.tsv"
+    write_ledger(
+        path,
+        [_result(accessions={"run": "ERR1"}), _result(status=later)],
+    )
+    kept = read_ledger(path)[("reads", "s1", TEST)]
+    assert kept.status is Status.SUBMITTED
+    assert kept.accessions == {"run": "ERR1"}
+
+
+def test_read_ledger_keeps_both_services(tmp_path):
+    """The same object on TEST and PRODUCTION gives two records."""
+    path = tmp_path / "r.tsv"
+    write_ledger(
+        path,
+        [
+            _result(accessions={"run": "ERR1"}),
+            _result(accessions={"run": "ERR2"}, environment=PROD),
+        ],
+    )
+    back = read_ledger(path)
+    assert back[("reads", "s1", TEST)].accessions == {"run": "ERR1"}
+    assert back[("reads", "s1", PROD)].accessions == {"run": "ERR2"}
 
 
 def _line(**overrides: str) -> str:
@@ -185,7 +236,7 @@ def _line(**overrides: str) -> str:
         ("", "empty"),
         ("\n\n", "empty"),
         ("object_type\talias\n", "missing column"),
-        (_header() + "reads\ts1\n", "line 2: expected 12"),
+        (_header() + "reads\ts1\n", "line 2: expected 13"),
         (_header() + _line(environment="dev"), "invalid environment"),
         (_header() + _line(original_status="X"), "invalid original_status"),
         (_header() + _line(status="DONE"), "unknown status 'DONE'"),
@@ -211,7 +262,9 @@ def test_read_ledger_accepts_empty_accession_parts(tmp_path):
     path.write_text(
         _header() + _line(accessions=";run=ERR1;"), encoding="utf-8"
     )
-    assert read_ledger(path)[("reads", "s1")].accessions == {"run": "ERR1"}
+    assert read_ledger(path)[("reads", "s1", TEST)].accessions == {
+        "run": "ERR1"
+    }
 
 
 def test_read_ledger_not_utf8(tmp_path):
@@ -230,16 +283,21 @@ def test_read_ledger_directory(tmp_path):
 
 def test_read_ledger_old_format_without_new_columns(tmp_path):
     """Ledgers lacking environment/original_status read with None."""
-    old = [c for c in COLUMNS if c not in ("environment", "original_status")]
+    old = [
+        c
+        for c in COLUMNS
+        if c not in ("environment", "original_status", "fingerprint")
+    ]
     values = _values(status="SKIPPED")
     path = tmp_path / "r.tsv"
     path.write_text(
         "\t".join(old) + "\n" + "\t".join(values[c] for c in old) + "\n",
         encoding="utf-8",
     )
-    result = read_ledger(path)[("reads", "s1")]
+    result = read_ledger(path)[("reads", "s1", None)]
     assert result.environment is None
     assert result.original_status is None
+    assert result.fingerprint is None
     assert is_done(result, Mode.VALIDATE, TEST) is False
 
 
@@ -247,7 +305,7 @@ def test_read_ledger_old_format_without_new_columns(tmp_path):
     ("status", "submit", "validate"),
     [
         (Status.SUBMITTED, True, True),
-        (Status.VALIDATED, False, True),
+        (Status.VALIDATED, False, False),
         (Status.FAILED, False, False),
         (Status.PREFLIGHT_FAILED, False, False),
         (Status.CANCELLED, False, False),
@@ -255,10 +313,29 @@ def test_read_ledger_old_format_without_new_columns(tmp_path):
     ],
 )
 def test_is_done_by_status_and_mode(status, submit, validate):
-    """Only successes appropriate to the mode count as done."""
+    """Without a fingerprint only a submission counts as done."""
     result = _result(status=status)
     assert is_done(result, Mode.SUBMIT, TEST) is submit
     assert is_done(result, Mode.VALIDATE, TEST) is validate
+
+
+def test_is_done_validated_needs_same_fingerprint():
+    """A validation counts only for unchanged content, and not on rerun."""
+    result = _result(status=Status.VALIDATED, fingerprint="f1")
+    assert is_done(result, Mode.VALIDATE, TEST, "f1") is True
+    assert is_done(result, Mode.VALIDATE, TEST, "f2") is False
+    assert is_done(result, Mode.VALIDATE, TEST, None) is False
+    assert is_done(result, Mode.VALIDATE, TEST, "f1", rerun=True) is False
+    assert is_done(result, Mode.SUBMIT, TEST, "f1") is False
+    unknown = _result(status=Status.VALIDATED)
+    assert is_done(unknown, Mode.VALIDATE, TEST, "f1") is False
+
+
+def test_is_done_submitted_whatever_the_fingerprint():
+    """A submitted object is never sent again, even changed or on rerun."""
+    result = _result(fingerprint="f1")
+    for mode in Mode:
+        assert is_done(result, mode, TEST, "other", rerun=True) is True
 
 
 @pytest.mark.parametrize("mode", list(Mode))
@@ -280,7 +357,9 @@ def test_is_done_skipped_uses_original_status():
     val = _result(status=Status.SKIPPED, original_status=Status.VALIDATED)
     assert is_done(sub, Mode.SUBMIT, TEST) is True
     assert is_done(val, Mode.SUBMIT, TEST) is False
-    assert is_done(val, Mode.VALIDATE, TEST) is True
+    assert is_done(val, Mode.VALIDATE, TEST) is False
+    val.fingerprint = "f"
+    assert is_done(val, Mode.VALIDATE, TEST, "f") is True
 
 
 def test_carry_forward_keeps_details():
@@ -319,22 +398,97 @@ def test_carry_forward_unknown_environment_note():
 
 
 @pytest.mark.parametrize("origin", [Status.SUBMITTED, Status.VALIDATED])
-def test_carry_forward_survives_repeated_resumes(tmp_path, origin):
-    """is_done stays the same across many skip/write/read cycles."""
+def test_carry_forward_survives_repeated_runs(tmp_path, origin):
+    """A skipped result written by an older version stays done."""
     path = tmp_path / "results.tsv"
-    write_ledger(path, [_result(status=origin, notes=["n1", "n2"])])
+    write_ledger(
+        path,
+        [_result(status=origin, notes=["n1", "n2"], fingerprint="f")],
+    )
     for _ in range(3):
-        previous = read_ledger(path)[("reads", "s1")]
+        previous = read_ledger(path)[("reads", "s1", TEST)]
         write_ledger(path, [carry_forward(previous)])
-    final = read_ledger(path)[("reads", "s1")]
+    final = read_ledger(path)[("reads", "s1", TEST)]
     assert final.status is Status.SKIPPED
     assert final.original_status is origin
     assert final.environment is TEST
+    assert final.fingerprint == "f"
     assert final.notes[1:] == ["n1", "n2"]
     assert len(final.notes) == 3
-    assert is_done(final, Mode.VALIDATE, TEST) is True
+    assert is_done(final, Mode.VALIDATE, TEST, "f") is True
     assert is_done(final, Mode.SUBMIT, TEST) is (origin is Status.SUBMITTED)
-    assert is_done(final, Mode.VALIDATE, PROD) is False
+    assert is_done(final, Mode.VALIDATE, PROD, "f") is False
+
+
+def test_supersedes_rules():
+    """Submissions are only replaced by fresh submissions; skips never."""
+    submitted = _result()
+    validated = _result(status=Status.VALIDATED)
+    failed = _result(status=Status.FAILED)
+    skipped = carry_forward(submitted)
+    assert supersedes(validated, None) is True
+    assert supersedes(skipped, None) is False
+    assert supersedes(skipped, failed) is False
+    for status in Status:
+        newer = _result(status=status)
+        if status is Status.SKIPPED:
+            continue
+        assert supersedes(newer, validated) is True
+        assert supersedes(newer, failed) is True
+        assert supersedes(newer, submitted) is (status is Status.SUBMITTED)
+        assert supersedes(newer, skipped) is (status is Status.SUBMITTED)
+
+
+def test_merge_results_keeps_order_and_other_records(tmp_path):
+    """Merging keeps old lines in place and appends new objects."""
+    records = {
+        ledger_key(r): r
+        for r in [
+            _result("a", accessions={"run": "ERR1"}),
+            _result("b", Status.VALIDATED),
+            _result("a", accessions={"run": "ERR9"}, environment=PROD),
+            _result("gone", accessions={"run": "ERR5"}),
+        ]
+    }
+    merged = merge_results(
+        records,
+        [
+            _result("a", Status.FAILED),
+            carry_forward(records[("reads", "b", TEST)]),
+            _result("b", Status.FAILED),
+            _result("c", Status.VALIDATED),
+        ],
+    )
+    assert list(merged) == [*records, ("reads", "c", TEST)]
+    assert merged[("reads", "a", TEST)].status is Status.SUBMITTED
+    assert merged[("reads", "b", TEST)].status is Status.FAILED
+    assert merged[("reads", "a", PROD)].accessions == {"run": "ERR9"}
+    assert merged[("reads", "gone", TEST)] is records[("reads", "gone", TEST)]
+    assert len(records) == 4
+
+
+def test_ledger_round_trip_is_byte_identical(tmp_path):
+    """Reading and rewriting a ledger reproduces it exactly."""
+    path = tmp_path / "results.tsv"
+    write_ledger(
+        path,
+        [
+            _result(
+                "a",
+                accessions={"run": "ERR1", "experiment": "ERX1"},
+                errors=["e1", "e2"],
+                notes=["n"],
+                log_path=Path("/x/a.log"),
+                duration=1.23456,
+                row=4,
+                fingerprint="f" * 64,
+            ),
+            _result("b", Status.FAILED, environment=PROD),
+        ],
+    )
+    before = path.read_bytes()
+    write_ledger(path, read_ledger(path).values())
+    assert path.read_bytes() == before
 
 
 def test_skipped_without_original_status_is_not_done():

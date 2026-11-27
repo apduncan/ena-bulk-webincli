@@ -13,6 +13,7 @@ from the sheet are always rendered as plain text, never as rich markup.
 """
 
 import getpass
+import re
 import sys
 from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
@@ -38,6 +39,7 @@ from rich.rule import Rule
 from rich.table import Table
 from rich.text import Text
 
+from ena_bulk_webincli.backends.webin_cli import WebinCliTask
 from ena_bulk_webincli.config import (
     PASSWORD_ENV,
     USERNAME_ENV,
@@ -47,7 +49,6 @@ from ena_bulk_webincli.config import (
 )
 from ena_bulk_webincli.core.report import format_duration
 from ena_bulk_webincli.core.task import Status, TaskResult
-from ena_bulk_webincli.reads.task import ReadTask
 from ena_bulk_webincli.reads.workflow import (
     Prepared,
     RunOutcome,
@@ -83,6 +84,40 @@ MAX_ERRORS: int = 3
 """Most messages shown per failed row in the console."""
 
 _STATUS_WIDTH = max(len(status.value) for status in Status)
+_CONTROL = re.compile(r"[\x00-\x1f\x7f-\x9f]")
+_CONTROL_NOT_NEWLINE = re.compile(r"[\x00-\x09\x0b-\x1f\x7f-\x9f]")
+
+
+def clean(text: object, *, newlines: bool = False) -> str:
+    """Make outside text safe to print on a terminal.
+
+    Every string that comes from the sheet, the file system or
+    Webin-CLI goes through here before it is shown, so that escape
+    sequences or other control characters in it can never move the
+    cursor, recolour the terminal or hide text.
+
+    Args:
+        text: Any value; converted with ``str``.
+        newlines: Keep line breaks instead of replacing them.
+
+    Returns:
+        The text with each control character replaced by a space.
+    """
+    pattern = _CONTROL_NOT_NEWLINE if newlines else _CONTROL
+    return pattern.sub(" ", str(text))
+
+
+def _plain(text: object, style: str = "") -> Text:
+    """Make a rich Text from outside text, never as markup.
+
+    Args:
+        text: Any value.
+        style: Style of the whole text.
+
+    Returns:
+        The cleaned text.
+    """
+    return Text(clean(text), style=style)
 
 
 def _first(messages: Sequence[str]) -> str:
@@ -92,9 +127,9 @@ def _first(messages: Sequence[str]) -> str:
         messages: Messages, most useful first.
 
     Returns:
-        The first one on a single line.
+        The first one on a single line, cleaned.
     """
-    return " ".join(messages[0].split()) if messages else ""
+    return " ".join(clean(messages[0]).split()) if messages else ""
 
 
 def _service(environment: Environment) -> str:
@@ -122,7 +157,7 @@ def result_line(result: TaskResult) -> Text:
     line = Text.assemble(
         (f"{result.status.value:<{_STATUS_WIDTH}}", STYLES[result.status]),
         f"  row {row:>3}  ",
-        (result.alias, "bold"),
+        (clean(result.alias), "bold"),
     )
     if result.attempts:
         line.append(f"  {format_duration(result.duration)}", style="dim")
@@ -132,20 +167,24 @@ def result_line(result: TaskResult) -> Text:
         accessions = ", ".join(
             f"{kind} {acc}" for kind, acc in sorted(result.accessions.items())
         )
-        line.append(f"  {accessions}")
+        line.append(f"  {clean(accessions)}")
     if not result.status.ok:
         message = _first(result.errors) or _first(result.notes)
         if message:
             line.append(f"  {message}", style=STYLES[result.status])
+    for warning in result.warnings:
+        line.append(f"\n  Attention: {_first([warning])}", "bold yellow")
     return line
 
 
 class RunDisplay:
     """Live progress of a validate or submit run.
 
-    Use as a context manager. Rows decided before running (failed
-    local checks, skipped) are listed on entry. Then :meth:`started`
-    and :meth:`finished` are wired to the workflow's callbacks.
+    Use as a context manager and wire :meth:`ready`, :meth:`started`
+    and :meth:`finished` to the workflow's callbacks. :meth:`ready`
+    says where earlier results were copied and lists the rows decided
+    before running (failed local checks, skipped), then the progress
+    bar starts.
 
     Args:
         console: Where to draw; normally standard error.
@@ -161,18 +200,35 @@ class RunDisplay:
         self._task: TaskID | None = None
 
     def __enter__(self) -> "RunDisplay":
-        """List the decided rows and start the progress bar.
+        """Enter the display; nothing is shown until :meth:`ready`.
 
         Returns:
             This display.
         """
+        return self
+
+    def ready(self, archived: Path | None) -> None:
+        """Show what is known before the first row starts.
+
+        Args:
+            archived: Where the previous results were copied, if
+                anywhere.
+        """
+        if archived is not None:
+            self.print(
+                _plain(
+                    f"Previous results.tsv and report.md copied to "
+                    f"{archived}.",
+                    "dim",
+                )
+            )
         for number in sorted(self.plan.decided):
             self.print(result_line(self.plan.decided[number]))
         total = len(self.plan.to_run)
         if total and self.console.is_terminal:
             self._progress = Progress(
                 SpinnerColumn(),
-                TextColumn("{task.description}"),
+                TextColumn("{task.description}", markup=False),
                 BarColumn(),
                 MofNCompleteColumn(),
                 TimeElapsedColumn(),
@@ -204,10 +260,7 @@ class RunDisplay:
         Args:
             line: The line.
         """
-        if self.console.is_terminal:
-            self.console.print(line, no_wrap=True, overflow="ellipsis")
-        else:
-            self.console.print(line, soft_wrap=True)
+        self.console.print(line, soft_wrap=not self.console.is_terminal)
 
     def _describe(self) -> str:
         """Describe what is running.
@@ -217,7 +270,7 @@ class RunDisplay:
         """
         if not self.running:
             return "waiting"
-        shown = ", ".join(self.running[:3])
+        shown = clean(", ".join(self.running[:3]))
         more = len(self.running) - 3
         return f"running {shown}" + (f" +{more}" if more > 0 else "")
 
@@ -232,7 +285,7 @@ class RunDisplay:
                 self._task, advance=advance, description=self._describe()
             )
 
-    def started(self, task: ReadTask) -> None:
+    def started(self, task: WebinCliTask) -> None:
         """Note that a row has started.
 
         Args:
@@ -341,7 +394,10 @@ class Ui:
             message: What went wrong and what to do; plain text.
         """
         self.err.print(
-            Text.assemble(("Error: ", "bold red"), message), soft_wrap=True
+            Text.assemble(
+                ("Error: ", "bold red"), clean(message, newlines=True)
+            ),
+            soft_wrap=True,
         )
 
     def warning(self, message: str) -> None:
@@ -351,7 +407,9 @@ class Ui:
             message: Plain text.
         """
         self.err.print(
-            Text.assemble(("Warning: ", "bold yellow"), message),
+            Text.assemble(
+                ("Warning: ", "bold yellow"), clean(message, newlines=True)
+            ),
             soft_wrap=True,
         )
 
@@ -361,18 +419,7 @@ class Ui:
         Args:
             message: Plain text.
         """
-        self.err.print(Text(message), soft_wrap=True)
-
-    def archived(self, directory: Path) -> None:
-        """Say that earlier reports were moved aside.
-
-        Args:
-            directory: Where they were moved.
-        """
-        self.note(
-            f"Earlier results.tsv/report.md moved to {directory} "
-            "(kept, not overwritten)."
-        )
+        self.err.print(_plain(message), soft_wrap=True)
 
     # -- credentials ---------------------------------------------------
 
@@ -406,7 +453,7 @@ class Ui:
         Args:
             prepared: The checked sheet.
         """
-        table = Table(title=f"Local checks of {prepared.sheet.name}")
+        table = Table(title=_plain(f"Local checks of {prepared.sheet.name}"))
         table.add_column("Row", justify="right")
         table.add_column("Name")
         table.add_column("Files")
@@ -415,12 +462,12 @@ class Ui:
             result = (
                 Text("OK", style="green")
                 if row.ok
-                else Text("\n".join(row.problems), style="red")
+                else Text("\n".join(map(clean, row.problems)), style="red")
             )
             table.add_row(
                 str(row.number),
-                Text(row.name or "-"),
-                Text("\n".join(row.files) or "-"),
+                _plain(row.alias),
+                Text("\n".join(map(clean, row.files)) or "-"),
                 result,
             )
         self.out.print(table)
@@ -432,7 +479,7 @@ class Ui:
         )
         if passed:
             self.out.print(
-                Text(f"Manifests written to {prepared.layout.manifests}"),
+                _plain(f"Manifests written to {prepared.layout.manifests}"),
                 soft_wrap=True,
             )
         if passed < total:
@@ -475,6 +522,23 @@ class Ui:
                     style="bold cyan",
                 )
             )
+        elif production:
+            self.err.print(
+                Text(
+                    "Validation only: nothing is submitted. It uses the "
+                    "PRODUCTION service unless --test is given, because "
+                    "studies and samples are registered separately on "
+                    "each service.",
+                ),
+                soft_wrap=True,
+            )
+        else:
+            self.err.print(
+                Text(
+                    "Validation only, against the ENA TEST service: "
+                    "nothing is submitted."
+                )
+            )
         rows = len(plan.prepared.rows)
         details = Table.grid(padding=(0, 2))
         details.add_column(style="bold")
@@ -484,19 +548,25 @@ class Ui:
             "Command",
             Text(
                 f"{plan.mode.value} on {service}",
-                style="bold red" if production else "bold",
+                style="bold red" if submit and production else "bold",
             ),
         )
-        details.add_row("Sheet", Text(str(plan.prepared.sheet)))
-        details.add_row("Data", Text(str(plan.prepared.data_dir)))
-        details.add_row("Output", Text(str(plan.prepared.layout.root)))
+        details.add_row("Sheet", _plain(plan.prepared.sheet))
+        details.add_row("Data", _plain(plan.prepared.data_dir))
+        details.add_row("Output", _plain(plan.prepared.layout.root))
         breakdown = [f"{len(plan.to_run)} to run"]
-        for status in (Status.PREFLIGHT_FAILED, Status.SKIPPED):
+        for status, label in (
+            (Status.SKIPPED, "already done"),
+            (Status.PREFLIGHT_FAILED, "failed local checks"),
+        ):
             if plan.count(status):
-                breakdown.append(f"{plan.count(status)} {LABELS[status]}")
-        details.add_row("Rows", f"{rows} ({', '.join(breakdown).lower()})")
+                breakdown.append(f"{plan.count(status)} {label}")
         details.add_row(
-            "Jobs", f"{setup.jobs} at once, Java heap {setup.java_mem} each"
+            "Rows", Text(f"{rows} ({', '.join(breakdown).lower()})")
+        )
+        details.add_row(
+            "Jobs",
+            _plain(f"{setup.jobs} at once, Java heap {setup.java_mem} each"),
         )
         if setup.jar is None:
             webin = "not needed"
@@ -504,7 +574,7 @@ class Ui:
             webin = setup.webin_cli_version or "unknown"
         details.add_row(
             "Versions",
-            f"bulk-webincli {setup.tool_version}, Webin-CLI {webin}",
+            _plain(f"bulk-webincli {setup.tool_version}, Webin-CLI {webin}"),
         )
         self.err.print(details)
         self.err.print()
@@ -559,17 +629,11 @@ class Ui:
                 )
         counts.add_row(Text("Total", style="bold"), str(summary.total))
         self.out.print(counts)
-        speedup = (
-            "n/a" if summary.speedup is None else f"{summary.speedup:.1f}x"
-        )
-        self.out.print(
-            f"Wall time {format_duration(summary.wall_time)}, summed row "
-            f"time {format_duration(summary.task_time)}, speed-up "
-            f"{speedup} with {info.jobs} jobs."
-        )
+        self.out.print(Text(_timing(outcome)))
         self._failures(outcome.results)
-        self.out.print(Text(f"Report:  {outcome.report}"), soft_wrap=True)
-        self.out.print(Text(f"Results: {outcome.ledger}"), soft_wrap=True)
+        self._attention(outcome.results)
+        self.out.print(_plain(f"Report:  {outcome.report}"), soft_wrap=True)
+        self.out.print(_plain(f"Results: {outcome.ledger}"), soft_wrap=True)
         hint = _hint(outcome)
         if hint:
             self.out.print(Text(hint, style="bold"), soft_wrap=True)
@@ -588,14 +652,14 @@ class Ui:
             parts.append(
                 Text.assemble(
                     (f"row {result.row}  ", "bold"),
-                    (result.alias, "bold"),
+                    (clean(result.alias), "bold"),
                     "  ",
                     (LABELS[result.status], STYLES[result.status]),
                 )
             )
             messages = result.errors or result.notes
             for message in messages[:MAX_ERRORS]:
-                parts.append(Text(f"  - {' '.join(message.split())}"))
+                parts.append(Text(f"  - {_first([message])}"))
             if len(messages) > MAX_ERRORS:
                 more = len(messages) - MAX_ERRORS
                 parts.append(Text(f"  ... {more} more in report.md"))
@@ -610,6 +674,60 @@ class Ui:
                 border_style="red",
             )
         )
+
+    def _attention(self, results: Sequence[TaskResult]) -> None:
+        """List warnings on rows that otherwise succeeded.
+
+        Args:
+            results: All results of the run.
+        """
+        parts = [
+            Text.assemble(
+                (f"row {result.row}  ", "bold"),
+                (clean(result.alias), "bold"),
+                f"  {_first([warning])}",
+            )
+            for result in results
+            for warning in result.warnings
+        ]
+        if parts:
+            self.out.print(
+                Panel(
+                    Group(*parts),
+                    title=f"Needs your attention ({len(parts)})",
+                    title_align="left",
+                    border_style="yellow",
+                )
+            )
+
+    def accessions(self, outcome: RunOutcome) -> None:
+        """Print every accession obtained in this run, for safe keeping.
+
+        Used when ``results.tsv`` could not be written.
+
+        Args:
+            outcome: What the run did.
+        """
+        submitted = [
+            r for r in outcome.results if r.status is Status.SUBMITTED
+        ]
+        self.out.print(
+            Text(
+                "Accessions assigned in this run (keep this output):",
+                style="bold",
+            )
+        )
+        for result in submitted:
+            accessions = ", ".join(
+                f"{kind}={accession}"
+                for kind, accession in sorted(result.accessions.items())
+            )
+            self.out.print(
+                _plain(f"row {result.row}  {result.alias}  {accessions}"),
+                soft_wrap=True,
+            )
+        if not submitted:
+            self.out.print(Text("(none)"))
 
     # -- synth -----------------------------------------------------------
 
@@ -653,13 +771,13 @@ class Ui:
         table.add_column("Size", justify="right")
         for sample in result.samples:
             table.add_row(
-                Text(sample.name),
-                Text("\n".join(path.name for path in sample.files)),
+                _plain(sample.name),
+                Text("\n".join(clean(path.name) for path in sample.files)),
                 f"{sample.reads:,}",
                 "\n".join(format_bytes(size) for size in sample.bytes),
             )
         self.out.print(table)
-        self.out.print(Text(f"Sheet: {result.sheet}"), soft_wrap=True)
+        self.out.print(_plain(f"Sheet: {result.sheet}"), soft_wrap=True)
         if placeholders:
             self.warning(
                 "the sheet uses placeholder study/sample accessions, so it "
@@ -687,7 +805,7 @@ class Ui:
             version: Its Webin-CLI version.
         """
         self.out.print(
-            Text(f"Webin-CLI {version} is ready: {path}"), soft_wrap=True
+            _plain(f"Webin-CLI {version} is ready: {path}"), soft_wrap=True
         )
 
 
@@ -717,7 +835,7 @@ class _Advance:
         if self.progress is not None and self.task is not None:
             self.progress.advance(self.task)
         else:
-            self.console.print(Text(f"Generated {sample.name}"))
+            self.console.print(_plain(f"Generated {sample.name}"))
 
 
 def _hint(outcome: RunOutcome) -> str | None:
@@ -731,10 +849,39 @@ def _hint(outcome: RunOutcome) -> str | None:
     """
     statuses = {result.status for result in outcome.results}
     if outcome.info.interrupted or Status.CANCELLED in statuses:
-        return "Run the same command with --resume to carry on."
+        return (
+            "Run the same command again to carry on: rows already done "
+            "are skipped."
+        )
     if Status.FAILED in statuses or Status.PREFLIGHT_FAILED in statuses:
         return (
-            "Fix the rows above, then run the same command with --resume "
-            "to send only the rows not done yet."
+            "Fix the rows above, then run the same command again: rows "
+            "already done are skipped."
         )
     return None
+
+
+def _timing(outcome: RunOutcome) -> str:
+    """Describe how long the run took and what parallelism gained.
+
+    The speed-up is only mentioned when at least two rows really ran
+    and running them in parallel helped.
+
+    Args:
+        outcome: What the run did.
+
+    Returns:
+        One sentence.
+    """
+    summary = outcome.summary
+    jobs = outcome.info.jobs
+    text = (
+        f"Took {format_duration(summary.wall_time)} with "
+        f"{jobs} {'job' if jobs == 1 else 'jobs'}"
+    )
+    ran = sum(1 for result in outcome.results if result.attempts > 0)
+    if ran >= 2 and summary.speedup is not None and summary.speedup > 1.0:
+        text += (
+            f", about {summary.speedup:.1f}x faster than running one at a time"
+        )
+    return text + "."

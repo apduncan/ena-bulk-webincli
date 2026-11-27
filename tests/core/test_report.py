@@ -179,7 +179,8 @@ def test_render_report_mixed_submit_test():
     assert "### Cancelled (1)" in text
     assert "- `s5` (sheet row 6)" in text
     assert "## What to do next" in text
-    assert "--resume" in text
+    assert "--resume" not in text
+    assert "rows already done are skipped" in text
     assert "Failed local checks" in text.split("## What to do next")[1]
     assert "temporary network" in text
     assert "accessions from the TEST service are temporary" in text
@@ -222,8 +223,9 @@ def test_render_report_validate_all_passed():
     assert "| Row | Name | Time | Notes |" in text
     assert "| 3 | b | 2.0s | info |" in text
     assert "submit --test" in text
-    assert "--resume" not in text
+    assert "already done" not in text
     assert "Warning" not in text
+    assert "Attention" not in text
 
 
 def test_render_report_validate_without_notes_production():
@@ -340,3 +342,24 @@ def test_render_report_skipped_validated_on_production():
     text = render_report(_info(command="validate"), [carry_forward(previous)])
     assert "| Row | Name | Earlier outcome | Service |\n" in text
     assert "| 9 | v | Validated | PRODUCTION |" in text
+
+
+def test_render_report_quotes_warnings_prominently():
+    """Warnings on any result are quoted under the title, by row."""
+    results = [
+        _r(
+            "late",
+            Status.SKIPPED,
+            row=9,
+            original_status=Status.SUBMITTED,
+            warnings=["changed since it was submitted"],
+        ),
+        _r("early", Status.VALIDATED, row=2, warnings=["look <here>"]),
+    ]
+    text = render_report(_info(), results)
+    head = text.split("## Run details")[0]
+    assert head.index("`early` (sheet row 2)") < head.index("`late`")
+    assert "> **Attention: `late` (sheet row 9).** changed since it was" in (
+        head
+    )
+    assert "look \\<here>" in head

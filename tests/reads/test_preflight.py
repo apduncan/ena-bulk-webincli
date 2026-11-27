@@ -360,3 +360,21 @@ def test_check_rows_sorted_by_row_and_combined(tmp_path):
     assert list(problems) == [3, 9]
     assert problems[3][0].startswith("experiment_name 'x' is also used")
     assert problems[3][1].startswith("FASTQ file 'missing3.fq' not found")
+
+
+@pytest.mark.parametrize(
+    "name", ["..", ".", "/", "../", "_._", "...", "\u00e9"]
+)
+def test_check_rows_rejects_names_without_a_usable_folder(tmp_path, name):
+    """Names whose safe form is empty or only dots/underscores fail."""
+    write(tmp_path, "a.fq")
+    problems = check_rows([row(2, name, "a.fq")], tmp_path)
+    assert len(problems[2]) == 1
+    assert "not a usable folder name" in problems[2][0]
+
+
+@pytest.mark.parametrize("name", ["a", "._a", "1", "-"])
+def test_check_rows_accepts_names_with_a_usable_folder(tmp_path, name):
+    """A safe form with any letter, digit or dash is fine."""
+    write(tmp_path, "a.fq")
+    assert check_rows([row(2, name, "a.fq")], tmp_path) == {}

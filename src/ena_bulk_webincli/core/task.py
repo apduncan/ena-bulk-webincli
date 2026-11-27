@@ -25,7 +25,7 @@ class Status(StrEnum):
     PREFLIGHT_FAILED = "PREFLIGHT_FAILED"
     """Local checks failed, so the backend was never called."""
     SKIPPED = "SKIPPED"
-    """Already successful in an earlier run (``--resume``)."""
+    """Already done in an earlier run, so not run again."""
     CANCELLED = "CANCELLED"
     """The run was interrupted before this task finished."""
 
@@ -63,6 +63,14 @@ class TaskResult:
         original_status: For a ``SKIPPED`` result, the successful
             status carried forward from the earlier run; otherwise
             None.
+        fingerprint: Digest of everything the backend was given for
+            this object (for reads: manifest text and data file
+            identities), so a later run can tell whether the object
+            changed since this outcome. None if unknown.
+        warnings: Messages the user must not miss even though the
+            status is a success, e.g. that an object changed since it
+            was submitted and was not sent again. Shown in reports and
+            on the console; not stored in the ledger.
     """
 
     object_type: str
@@ -78,6 +86,8 @@ class TaskResult:
     row: int | None = None
     environment: Environment | None = None
     original_status: Status | None = None
+    fingerprint: str | None = None
+    warnings: list[str] = field(default_factory=list)
 
 
 @runtime_checkable

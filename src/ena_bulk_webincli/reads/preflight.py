@@ -7,6 +7,7 @@ that exist, are readable, look like what their names say and are used
 only once.
 """
 
+import re
 import stat
 from collections.abc import Sequence
 from pathlib import Path
@@ -19,6 +20,9 @@ _GZIP = ("gzip", b"\x1f\x8b")
 _BZIP2 = ("bzip2", b"BZh")
 _BAM = ("BAM (BGZF/gzip)", b"\x1f\x8b")
 _CRAM = ("CRAM", b"CRAM")
+
+_ONLY_DOTS = re.compile(r"[._]*")
+"""Safe names made only of these cannot name a folder of their own."""
 
 
 def resolve_file(path: str, data_dir: Path) -> Path:
@@ -72,6 +76,9 @@ def _check_names(
         by_name.setdefault(row.name, []).append(row)
         by_disk.setdefault(safe_name(row.name).lower(), []).append(row)
     for row in rows:
+        unusable = _unusable_name(row.name)
+        if unusable is not None:
+            _add(problems, row.row, unusable)
         same = [o.row for o in by_name[row.name] if o is not row]
         if same:
             others = ", ".join(str(number) for number in same)
@@ -99,6 +106,30 @@ def _check_names(
                 f"experiment_name {row.name!r} clashes with {other.name!r}"
                 f" in row {other.row}: {why}; rename one of them",
             )
+
+
+def _unusable_name(name: str) -> str | None:
+    """Refuse a name that cannot name its own folder.
+
+    Webin-CLI and this tool name per-row folders and files after the
+    safe form of the name. A safe form that is empty or only dots and
+    underscores (``""``, ``"."``, ``".."``, ``"_"``...) would escape
+    that folder or share it with other rows.
+
+    Args:
+        name: The experiment name.
+
+    Returns:
+        A problem message, or None if the name is usable.
+    """
+    safe = safe_name(name)
+    if _ONLY_DOTS.fullmatch(safe) is None:
+        return None
+    return (
+        f"experiment_name {name!r} cannot be used: it would be saved as "
+        f"{safe!r}, which is not a usable folder name; include letters "
+        "or digits"
+    )
 
 
 def _signature(file: ReadFile) -> tuple[str, bytes] | None:

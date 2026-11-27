@@ -1,23 +1,28 @@
-"""The results ledger, ``results.tsv``: one line per object.
+"""The results ledger, ``results.tsv``: the cumulative record of outcomes.
 
-The ledger is the machine-readable record of a run. It drives
-``--resume``: objects already done in an earlier run are skipped. It is
-plain tab-separated text with a header, so it also opens cleanly in a
-spreadsheet program.
+The ledger is the machine-readable record of everything sent to ENA
+from one output directory. It is plain tab-separated text with a
+header, so it also opens cleanly in a spreadsheet program.
 
-Each line records the submission service (``environment``) its outcome
-belongs to, so a success on the TEST service never makes a PRODUCTION
-run skip that object. Skipped objects keep their earlier outcome:
-:func:`carry_forward` turns an earlier success into a ``SKIPPED``
-result whose ``original_status`` column holds that success, so
-:func:`is_done` gives the same answer however many times a run is
-resumed.
+An object is identified by ``(object_type, alias, environment)``: the
+ledger holds at most one line per object per submission service, so a
+success on the TEST service never makes a PRODUCTION run skip that
+object, and both services' accessions are kept side by side.
+
+The ledger is cumulative. A run reads it, decides from it what is
+already done, and writes it back with only the lines it has something
+new and better to say about (:func:`merge_results`). Lines for other
+services and for objects no longer in the sheet are kept. A
+``SUBMITTED`` line is never replaced except by a fresh ``SUBMITTED``
+for the same object and service: it is the record of a real
+submission. ``SKIPPED`` results are never written; the line they were
+carried forward from stays as it is.
 """
 
 import os
 import re
 import uuid
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 from pathlib import Path
 
 from ena_bulk_webincli.config import Environment, Mode
@@ -30,6 +35,7 @@ COLUMNS: tuple[str, ...] = (
     "status",
     "original_status",
     "environment",
+    "fingerprint",
     "accessions",
     "error",
     "notes",
@@ -40,7 +46,7 @@ COLUMNS: tuple[str, ...] = (
 """Ledger columns, in file order."""
 
 _OPTIONAL_COLUMNS: frozenset[str] = frozenset(
-    {"original_status", "environment"}
+    {"original_status", "environment", "fingerprint"}
 )
 """Columns that older ledgers lack; they read back as None."""
 
@@ -53,12 +59,6 @@ _SKIP_NOTE: str = (
 )
 """Template of the human-readable note on a carried-forward result."""
 
-_DONE_STATUSES: dict[Mode, frozenset[Status]] = {
-    Mode.SUBMIT: frozenset({Status.SUBMITTED}),
-    Mode.VALIDATE: frozenset({Status.VALIDATED, Status.SUBMITTED}),
-}
-"""Original statuses that make an object done, per run mode."""
-
 _WHITESPACE_RE: re.Pattern[str] = re.compile(r"[\t\r\n]+")
 """Characters that would break the line-and-tab structure of a TSV."""
 
@@ -67,18 +67,72 @@ class LedgerError(Exception):
     """Raised when a ledger file exists but cannot be understood."""
 
 
-def is_done(result: TaskResult, mode: Mode, environment: Environment) -> bool:
+type LedgerKey = tuple[str, str, Environment | None]
+"""Identity of a ledger line: object type, alias and service."""
+
+
+def ledger_key(result: TaskResult) -> LedgerKey:
+    """Return the ledger identity of a result.
+
+    Args:
+        result: Any result.
+
+    Returns:
+        ``(object_type, alias, environment)``.
+    """
+    return (result.object_type, result.alias, result.environment)
+
+
+def effective_status(result: TaskResult) -> Status | None:
+    """Return the status that decides whether a result is done.
+
+    Args:
+        result: Any result.
+
+    Returns:
+        ``original_status`` for a ``SKIPPED`` result (possibly None),
+        otherwise the result's own status.
+    """
+    if result.status is Status.SKIPPED:
+        return result.original_status
+    return result.status
+
+
+def is_submitted(result: TaskResult) -> bool:
+    """Whether a result records a real submission.
+
+    Args:
+        result: Any result.
+
+    Returns:
+        True for ``SUBMITTED``, or ``SKIPPED`` carried forward from it.
+    """
+    return effective_status(result) is Status.SUBMITTED
+
+
+def is_done(
+    result: TaskResult,
+    mode: Mode,
+    environment: Environment,
+    fingerprint: str | None = None,
+    *,
+    rerun: bool = False,
+) -> bool:
     """Whether an earlier result means the object need not run again.
 
-    The earlier result must come from the same submission service. For
-    ``Mode.SUBMIT`` only a submitted object is done; for
-    ``Mode.VALIDATE`` a validated or submitted object is done. A
-    ``SKIPPED`` result counts as its ``original_status``.
+    The earlier result must come from the same submission service. A
+    submitted object is done for both modes: it is never sent again.
+    For ``Mode.VALIDATE`` a validated object is also done, unless
+    ``rerun`` is set or the object changed since: its fingerprint must
+    be known and equal to ``fingerprint``. A ``SKIPPED`` result counts
+    as its ``original_status``.
 
     Args:
         result: The earlier result, usually from :func:`read_ledger`.
         mode: What the new run will do.
         environment: The service the new run will use.
+        fingerprint: The object's fingerprint now, if known.
+        rerun: Validate again even objects validated before.
 
     Returns:
         True if the object should be skipped. Always False when the
@@ -86,18 +140,26 @@ def is_done(result: TaskResult, mode: Mode, environment: Environment) -> bool:
     """
     if result.environment is None or result.environment != environment:
         return False
-    return _effective_status(result) in _DONE_STATUSES[mode]
+    status = effective_status(result)
+    if status is Status.SUBMITTED:
+        return True
+    return (
+        mode is Mode.VALIDATE
+        and status is Status.VALIDATED
+        and not rerun
+        and fingerprint is not None
+        and result.fingerprint == fingerprint
+    )
 
 
 def carry_forward(previous: TaskResult) -> TaskResult:
     """Make the ``SKIPPED`` result for an object done in an earlier run.
 
-    Accessions, row, log path, environment and earlier notes are kept,
-    and ``original_status`` records the earlier success so that
-    :func:`is_done` still holds when the new ledger is read back. One
-    human-readable note saying so is put first; carrying forward again
-    does not repeat it. Duration and attempts are zero because nothing
-    ran this time.
+    Accessions, row, log path, environment, fingerprint and earlier
+    notes are kept, and ``original_status`` records the earlier
+    success. One human-readable note saying so is put first; carrying
+    forward again does not repeat it. Duration and attempts are zero
+    because nothing ran this time.
 
     Args:
         previous: The earlier successful result, e.g. from
@@ -111,8 +173,8 @@ def carry_forward(previous: TaskResult) -> TaskResult:
             carried forward (validated, submitted, or skipped from one
             of those).
     """
-    origin = _effective_status(previous)
-    if origin is None or origin not in _DONE_STATUSES[Mode.VALIDATE]:
+    origin = effective_status(previous)
+    if origin not in (Status.VALIDATED, Status.SUBMITTED):
         raise ValueError(
             f"Cannot carry forward {previous.object_type} "
             f"{previous.alias!r} with status {previous.status}."
@@ -135,22 +197,50 @@ def carry_forward(previous: TaskResult) -> TaskResult:
         row=previous.row,
         environment=previous.environment,
         original_status=origin,
+        fingerprint=previous.fingerprint,
     )
 
 
-def _effective_status(result: TaskResult) -> Status | None:
-    """Return the status that decides whether a result is done.
+def supersedes(new: TaskResult, old: TaskResult | None) -> bool:
+    """Whether a new result should replace a ledger line.
 
     Args:
-        result: Any result.
+        new: A result of the current run, with the same key as ``old``.
+        old: The line already in the ledger, if any.
 
     Returns:
-        ``original_status`` for a ``SKIPPED`` result (possibly None),
-        otherwise the result's own status.
+        False for ``SKIPPED`` results (nothing new happened) and for
+        anything but a fresh ``SUBMITTED`` when ``old`` records a
+        submission; True otherwise.
     """
-    if result.status is Status.SKIPPED:
-        return result.original_status
-    return result.status
+    if new.status is Status.SKIPPED:
+        return False
+    if old is None:
+        return True
+    return not is_submitted(old) or new.status is Status.SUBMITTED
+
+
+def merge_results(
+    records: Mapping[LedgerKey, TaskResult], results: Iterable[TaskResult]
+) -> dict[LedgerKey, TaskResult]:
+    """Fold a run's results into the earlier records.
+
+    Earlier lines keep their position; new objects are added at the end
+    in the order given. See :func:`supersedes` for which lines change.
+
+    Args:
+        records: The ledger as read by :func:`read_ledger`.
+        results: Results of the current run.
+
+    Returns:
+        The new ledger contents, keyed like ``records``.
+    """
+    merged = dict(records)
+    for result in results:
+        key = ledger_key(result)
+        if supersedes(result, merged.get(key)):
+            merged[key] = result
+    return merged
 
 
 def write_ledger(path: Path, results: Iterable[TaskResult]) -> None:
@@ -169,22 +259,23 @@ def write_ledger(path: Path, results: Iterable[TaskResult]) -> None:
     atomic_write_text(path, "\n".join(lines) + "\n")
 
 
-def read_ledger(path: Path) -> dict[tuple[str, str], TaskResult]:
+def read_ledger(path: Path) -> dict[LedgerKey, TaskResult]:
     """Read a ledger written by :func:`write_ledger`.
 
     Columns are found by header name, so their order and any extra
-    columns do not matter. ``retryable`` is not stored and reads back
-    as False. Ledgers from older versions without the
-    ``original_status`` and ``environment`` columns read back with
-    those fields None, so their objects are simply run again. If an
-    object appears twice the last line wins.
+    columns do not matter. ``retryable`` and ``warnings`` are not
+    stored and read back empty. Ledgers from older versions without
+    the ``original_status``, ``environment`` or ``fingerprint`` columns
+    read back with those fields None. If an object appears twice, the
+    later line wins unless only the earlier one records a submission:
+    a submission record is never lost.
 
     Args:
         path: The ledger file.
 
     Returns:
-        Results keyed by ``(object_type, alias)``; empty if the file
-        does not exist.
+        Results keyed by :func:`ledger_key`, in file order; empty if
+        the file does not exist.
 
     Raises:
         LedgerError: If the file cannot be read or is malformed.
@@ -213,7 +304,7 @@ def read_ledger(path: Path) -> dict[tuple[str, str], TaskResult]:
             f"{path}: not a results ledger; missing column(s): "
             + ", ".join(missing)
         )
-    results: dict[tuple[str, str], TaskResult] = {}
+    results: dict[LedgerKey, TaskResult] = {}
     for number, line in lines[1:]:
         cells = line.split("\t")
         if len(cells) != len(header):
@@ -226,7 +317,14 @@ def read_ledger(path: Path) -> dict[tuple[str, str], TaskResult]:
             result = _from_record(record)
         except ValueError as exc:
             raise LedgerError(f"{path}, line {number}: {exc}") from exc
-        results[(result.object_type, result.alias)] = result
+        key = ledger_key(result)
+        earlier = results.get(key)
+        if (
+            earlier is None
+            or not is_submitted(earlier)
+            or is_submitted(result)
+        ):
+            results[key] = result
     return results
 
 
@@ -311,6 +409,7 @@ def _to_cells(result: TaskResult) -> list[str]:
         result.status.value,
         "" if result.original_status is None else result.original_status,
         "" if result.environment is None else result.environment.value,
+        "" if result.fingerprint is None else _flatten(result.fingerprint),
         accessions,
         _join_messages(result.errors),
         _join_messages(result.notes),
@@ -348,6 +447,7 @@ def _from_record(record: dict[str, str]) -> TaskResult:
         environment=_parse_enum(
             record.get("environment", ""), "environment", Environment
         ),
+        fingerprint=record.get("fingerprint", "") or None,
         accessions=_parse_accessions(record["accessions"]),
         errors=_split_messages(record["error"]),
         notes=_split_messages(record["notes"]),

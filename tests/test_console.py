@@ -1,3 +1,4 @@
+import dataclasses
 import getpass
 import io
 from datetime import datetime
@@ -117,12 +118,10 @@ def test_messages_go_to_stderr(ui):
     ui.error("bad [thing]")
     ui.warning("careful")
     ui.note("fyi")
-    ui.archived(Path("/out/history/1"))
     err = text_of(ui.err)
     assert "Error: bad [thing]" in err
     assert "Warning: careful" in err
     assert "fyi" in err
-    assert "/out/history/1" in err
     assert text_of(ui.out) == ""
 
 
@@ -143,14 +142,14 @@ def test_summary_lists_counts_failures_and_paths(ui):
     out = text_of(ui.out)
     assert "ENA TEST validate: 3 of 15 rows valid" in out
     assert "Failed" in out and "12" in out
-    assert "speed-up 7.5x with 2 jobs" in out
+    assert "Took 2.0s with 2 jobs, about 7.5x faster than running one" in out
     assert "Rows not done (12)" in out
     assert "e2" in out and "e3" not in out
     assert "2 more in report.md" in out
     assert "and 2 more rows" in out
     assert "/out/report.md" in out
     assert "/out/results.tsv" in out
-    assert "--resume" in out
+    assert "run the same command again" in out
 
 
 def test_summary_all_ok_has_no_failure_panel(ui):
@@ -159,8 +158,9 @@ def test_summary_all_ok_has_no_failure_panel(ui):
     out = text_of(ui.out)
     assert "1 of 1 rows submitted" in out
     assert "Rows not done" not in out
-    assert "n/a" in out
-    assert "--resume" not in out
+    assert "Took 2.0s with 2 jobs." in out
+    assert "faster" not in out
+    assert "already done" not in out
 
 
 def test_summary_interrupted(ui):
@@ -173,7 +173,8 @@ def test_summary_interrupted(ui):
     out = text_of(ui.out)
     assert "interrupted by SIGTERM" in out
     assert "Not started." in out
-    assert "--resume to carry on" in out
+    assert "Run the same command again to carry on" in out
+    assert "--resume" not in out
 
 
 def test_summary_failure_without_messages(ui):
@@ -221,6 +222,8 @@ def test_header_test_submit_and_validate(tmp_path):
     )
     err = text_of(ui.err)
     assert "validate on ENA TEST" in err
+    assert "Validation only, against the ENA TEST service" in err
+    assert "unless --test" not in err
     assert "Webin-CLI not needed" in err
 
 
@@ -233,13 +236,17 @@ def test_run_display_plain_output(tmp_path):
         alias = "a"
 
     with Ui(err=err, out=make_console()).run_display(setup.plan) as display:
+        assert text_of(err) == ""
+        display.ready(Path("/out/history/20260101-000000"))
         display.started(Task())
         assert display.running == ["a"]
         display.finished(result("a", row=2, duration=1.0))
         assert display.running == []
     text = text_of(err)
-    assert "PREFLIGHT_FAILED" in text
-    assert "VALIDATED" in text
+    assert text.index("copied to /out/history/20260101-000000") < (
+        text.index("PREFLIGHT_FAILED")
+    )
+    assert text.index("PREFLIGHT_FAILED") < text.index("VALIDATED")
     assert "\x1b" not in text
 
 
@@ -258,6 +265,7 @@ def test_run_display_terminal_progress(tmp_path):
     display = console.RunDisplay(err, plan)
     assert display._describe() == "waiting"
     with display:
+        display.ready(None)
         for name in "abcde":
             display.started(Task(name))
         assert display._describe() == "running a, b, c +2"
@@ -360,3 +368,96 @@ def test_default_consoles_follow_sys_streams(capsys):
     captured = capsys.readouterr()
     assert "to stderr" in captured.err
     assert "/x.jar" in captured.out
+
+
+def test_summary_speedup_only_when_it_means_something(ui):
+    """No speed-up claim for one row, or when it was not faster."""
+    one = [result("a", row=2, duration=10.0)]
+    ui.summary(outcome(one, jobs=1), None)
+    slow = [result(n, row=2, duration=0.5) for n in "ab"]
+    ui.summary(outcome(slow), None)
+    out = text_of(ui.out)
+    assert "Took 2.0s with 1 job." in out
+    assert "faster" not in out
+    assert "1 jobs" not in out
+
+
+def test_summary_attention_panel_for_warnings(ui):
+    """Warnings on skipped rows are shown in their own panel."""
+    skipped = result(
+        "a",
+        Status.SKIPPED,
+        row=2,
+        attempts=0,
+        accessions={"run": "ERR1"},
+        warnings=["changed since it was submitted"],
+    )
+    ui.summary(outcome([skipped]), None)
+    out = text_of(ui.out)
+    assert "Needs your attention (1)" in out
+    assert "changed since it was submitted" in out
+    assert "Rows not done" not in out
+    line = result_line(skipped).plain
+    assert "run ERR1" in line
+    assert "Attention: changed since it was submitted" in line
+
+
+def test_accessions_dump(ui):
+    """Every accession of this run can be printed for safe keeping."""
+    results = [
+        result(
+            "a",
+            Status.SUBMITTED,
+            row=2,
+            accessions={"run": "ERR1", "experiment": "ERX1"},
+        ),
+        result("b", Status.SKIPPED, row=3, accessions={"run": "ERR0"}),
+    ]
+    ui.accessions(outcome(results, command="submit"))
+    out = text_of(ui.out)
+    assert "row 2  a  experiment=ERX1, run=ERR1" in out
+    assert "ERR0" not in out
+    empty = Ui(out=make_console(), err=make_console())
+    empty.accessions(outcome([], command="submit"))
+    assert "(none)" in text_of(empty.out)
+
+
+def test_header_validate_production_has_no_banner(ui, tmp_path):
+    """Validation against production is explained, not alarmed about."""
+    ui.header(setup_for(tmp_path, Mode.VALIDATE, Environment.PRODUCTION))
+    err = text_of(ui.err)
+    assert "SUBMITTING" not in err
+    assert "PRODUCTION service unless --test is given" in err
+    assert "registered separately on each service" in err
+
+
+@pytest.mark.parametrize(
+    "text", ["\x1b[2J\x1b[31mred", "a\rb", "bell\x07", "c1\x9bx", "del\x7f"]
+)
+def test_clean_removes_control_characters(text):
+    """No control character survives cleaning."""
+    cleaned = console.clean(text)
+    assert not any(ord(c) < 32 or 127 <= ord(c) < 160 for c in cleaned)
+    assert console.clean("keep\nlines", newlines=True) == "keep\nlines"
+    assert console.clean("join\nlines") == "join lines"
+
+
+def test_outside_text_never_reaches_terminal_raw(tmp_path):
+    """Escape sequences from Webin-CLI or the sheet are neutralised."""
+    err = make_console(terminal=True)
+    out = make_console(terminal=True)
+    ui = Ui(out=out, err=err)
+    evil = "\x1b]0;pwned\x07\x1b[2J"
+    bad = result(f"name{evil}", Status.FAILED, row=2, errors=[f"boom{evil}"])
+    ui.error(f"oops{evil}")
+    ui.summary(outcome([bad]), None)
+    setup = dataclasses.replace(
+        setup_for(tmp_path, Mode.SUBMIT, Environment.TEST),
+        webin_cli_version=f"[bold red]11{evil}",
+    )
+    ui.header(setup)
+    for text in (text_of(err), text_of(out)):
+        assert "\x1b]0;" not in text
+        assert "\x1b[2J" not in text
+        assert "\x07" not in text
+    assert "[bold red]11" in text_of(err)

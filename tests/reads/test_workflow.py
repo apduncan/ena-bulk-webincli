@@ -2,6 +2,7 @@ import dataclasses
 import gzip
 import os
 import signal
+import threading
 from datetime import datetime
 from pathlib import Path
 
@@ -9,24 +10,30 @@ import pytest
 
 from ena_bulk_webincli.backends.webin_cli import WebinCliSettings
 from ena_bulk_webincli.cli import interrupt_on_termination
-from ena_bulk_webincli.config import Environment, Mode
+from ena_bulk_webincli.config import Credentials, Environment, Mode
 from ena_bulk_webincli.core.ledger import read_ledger, write_ledger
 from ena_bulk_webincli.core.task import Status, TaskResult
 from ena_bulk_webincli.reads import workflow
-from ena_bulk_webincli.reads.task import ReadTask, scrub_directory
 from ena_bulk_webincli.reads.workflow import (
     OutputLayout,
     SetupError,
     archive_previous,
+    check_credentials,
     default_out_dir,
     execute,
     format_bytes,
+    lock_output,
+    output_dir,
     parse_memory,
     physical_memory,
     plan_run,
     prepare,
     resource_warnings,
+    row_fingerprint,
 )
+
+TEST = Environment.TEST
+PROD = Environment.PRODUCTION
 
 HEADER = [
     "study_accession",
@@ -41,10 +48,11 @@ HEADER = [
 ]
 
 
-def fastq_gz(path: Path) -> None:
+def fastq_gz(path: Path, text: str | None = None) -> None:
     """Write a tiny gzip FASTQ file."""
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_bytes(gzip.compress(f"@{path.name}\nACGT\n+\nIIII\n".encode()))
+    body = text or f"@{path.name}\nACGT\n+\nIIII\n"
+    path.write_bytes(gzip.compress(body.encode(), mtime=0))
 
 
 def make_sheet(
@@ -55,6 +63,7 @@ def make_sheet(
     rows: list[dict[str, str]] | None = None,
     extra_columns: tuple[str, ...] = (),
     filename: str = "reads.tsv",
+    instrument: str = "Illumina MiSeq",
 ) -> Path:
     """Write a sheet with one paired-FASTQ row per name, and its data.
 
@@ -68,12 +77,13 @@ def make_sheet(
         files = [f"{name}_1.fastq.gz", f"{name}_2.fastq.gz"]
         if name not in missing:
             for file in files:
-                fastq_gz(directory / file)
+                if not (directory / file).exists():
+                    fastq_gz(directory / file)
         values = [
             "PRJEB00000",
             "ERS0000000",
             name,
-            "Illumina MiSeq",
+            instrument,
             "METAGENOMIC",
             "PCR",
             "AMPLICON",
@@ -87,14 +97,38 @@ def make_sheet(
     return sheet
 
 
-def statuses(results: list[TaskResult] | tuple[TaskResult, ...]) -> dict:
+def statuses(results) -> dict:
     return {r.alias: r.status for r in results}
 
 
-def settings_for(
-    webin_settings: WebinCliSettings, environment: Environment
-) -> WebinCliSettings:
-    return dataclasses.replace(webin_settings, environment=environment)
+def ledger_of(out: Path) -> dict:
+    return read_ledger(out / "results.tsv")
+
+
+def planned(sheet, out, mode=Mode.SUBMIT, environment=TEST, **kw):
+    return plan_run(prepare(sheet, out=out), mode, environment, **kw)
+
+
+def run_once(sheet, out, settings, mode=Mode.SUBMIT, **kw):
+    plan = planned(sheet, out, mode, settings.environment)
+    return execute(plan, settings, **kw)
+
+
+def for_env(settings: WebinCliSettings, environment) -> WebinCliSettings:
+    return dataclasses.replace(settings, environment=environment)
+
+
+def record(alias, status, environment=TEST, **kw):
+    kw.setdefault(
+        "accessions", {"run": "ERR1"} if status is Status.SUBMITTED else {}
+    )
+    return TaskResult(
+        object_type="reads",
+        alias=alias,
+        status=status,
+        environment=environment,
+        **kw,
+    )
 
 
 @pytest.fixture(autouse=True)
@@ -108,7 +142,7 @@ def _no_backoff(monkeypatch):
 
 
 def test_prepare_writes_manifests_for_good_rows(tmp_path):
-    """Good rows get manifests; failing rows keep their problems."""
+    """Good rows get manifests and fingerprints; failures keep problems."""
     sheet = make_sheet(
         tmp_path / "data",
         ["a", "b c", "gone"],
@@ -124,42 +158,59 @@ def test_prepare_writes_manifests_for_good_rows(tmp_path):
     assert rows["a"].ok
     assert rows["a"].manifest == prepared.layout.manifests / "a.txt"
     assert "NAME\ta\n" in rows["a"].manifest.read_text()
+    assert len(rows["a"].fingerprint) == 64
     assert rows["b c"].manifest.name == "b_c.txt"
     assert rows["a"].files == ("a_1.fastq.gz", "a_2.fastq.gz")
     assert not rows["gone"].ok
     assert rows["gone"].manifest is None
+    assert rows["gone"].fingerprint is None
     assert "not found" in rows["gone"].problems[0]
-    assert rows["nofiles"].read is None
-    assert rows["nofiles"].files == ()
-    assert any("missing" in p for p in rows["nofiles"].problems)
+    unparsable = rows["row 5"]
+    assert unparsable.name is None
+    assert unparsable.raw_name == "nofiles"
+    assert unparsable.read is None
+    assert any("missing" in p for p in unparsable.problems)
     assert not prepared.ok
     assert not (prepared.layout.manifests / "gone.txt").exists()
 
 
-def test_prepare_unparsable_row_without_name_uses_row_number(tmp_path):
-    """A row with no usable name is called 'row <n>'."""
-    sheet = make_sheet(tmp_path, ["a"], rows=[{"study_accession": "PRJEB1"}])
+def test_prepare_unparsable_row_is_named_by_row_number(tmp_path):
+    """A row that cannot be parsed is 'row <n>', never its raw name."""
+    sheet = make_sheet(
+        tmp_path,
+        ["a"],
+        rows=[
+            {"experiment_name": "a", "study_accession": "PRJEB1"},
+            {"study_accession": "PRJEB1"},
+        ],
+    )
     prepared = prepare(sheet, out=tmp_path / "out")
-    assert prepared.rows[1].name is None
-    assert prepared.rows[1].alias == "row 3"
-    failure = prepared.rows[1].failure(Environment.TEST)
+    named, nameless = prepared.rows[1], prepared.rows[2]
+    assert named.alias == "row 3"
+    failure = named.failure(TEST)
     assert failure.status is Status.PREFLIGHT_FAILED
     assert failure.alias == "row 3"
     assert failure.row == 3
-    assert failure.environment is Environment.TEST
-    assert failure.errors == list(prepared.rows[1].problems)
+    assert failure.environment is TEST
+    assert failure.errors == list(named.problems)
+    assert failure.notes == ["experiment_name in the sheet: 'a'"]
     assert failure.attempts == 0
+    assert nameless.alias == "row 4"
+    assert nameless.failure(None).notes == []
 
 
-def test_prepare_default_dirs(tmp_path, monkeypatch):
-    """Data dir defaults to the sheet's folder, out to ./webin-runs."""
+def test_default_out_dir_is_next_to_the_sheet(tmp_path, monkeypatch):
+    """The default output folder does not depend on the current folder."""
     sheet = make_sheet(tmp_path / "data", ["a"], filename="my sheet.tsv")
-    monkeypatch.chdir(tmp_path)
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    monkeypatch.chdir(elsewhere)
+    expected = (tmp_path / "data" / "webin-runs" / "my sheet").resolve()
+    assert default_out_dir(Path("../data/my sheet.tsv")) == expected
+    assert output_dir(sheet) == expected
+    assert output_dir(sheet, Path("rel")) == elsewhere.resolve() / "rel"
     prepared = prepare(sheet)
-    assert prepared.layout.root == tmp_path.resolve() / "webin-runs" / (
-        "my sheet"
-    )
-    assert default_out_dir(sheet) == Path.cwd() / "webin-runs" / "my sheet"
+    assert prepared.layout.root == expected
     assert prepared.rows[0].manifest.is_file()
 
 
@@ -217,95 +268,171 @@ def test_prepare_manifest_write_error(tmp_path):
         prepare(sheet, out=out)
 
 
+@pytest.mark.parametrize(
+    "where",
+    [
+        "results.tsv",
+        "report.md",
+        "history/20260101-000000/results.tsv",
+        "manifests/reads.tsv",
+        "webin/test/a/reads.tsv",
+        "logs/reads.tsv",
+    ],
+)
+def test_prepare_refuses_sheet_among_own_outputs(tmp_path, where):
+    """The sheet may not be one of the tool's own output files."""
+    out = tmp_path / "out"
+    source = make_sheet(tmp_path, ["a"])
+    sheet = out / where
+    sheet.parent.mkdir(parents=True, exist_ok=True)
+    sheet.write_text(source.read_text())
+    with pytest.raises(SetupError, match="own output files"):
+        prepare(sheet, data_dir=tmp_path, out=out)
+
+
+def test_prepare_accepts_sheet_in_out_root(tmp_path):
+    """A sheet kept directly in the output folder is fine."""
+    out = tmp_path / "out"
+    sheet = make_sheet(out, ["a"])
+    assert prepare(sheet, out=out).ok
+
+
+def test_row_fingerprint_tracks_manifest_and_files(tmp_path):
+    """Any change to the manifest or a data file changes the print."""
+    sheet = make_sheet(tmp_path, ["a"])
+    out = tmp_path / "out"
+    first = prepare(sheet, out=out).rows[0]
+    assert prepare(sheet, out=out).rows[0].fingerprint == first.fingerprint
+    data = tmp_path / "a_1.fastq.gz"
+    stat = data.stat()
+    os.utime(data, ns=(stat.st_atime_ns, stat.st_mtime_ns + 1000))
+    touched = prepare(sheet, out=out).rows[0].fingerprint
+    assert touched != first.fingerprint
+    fastq_gz(data, "@x\nACGTACGT\n+\nIIIIIIII\n")
+    resized = prepare(sheet, out=out).rows[0].fingerprint
+    assert resized not in (first.fingerprint, touched)
+    make_sheet(tmp_path, ["a"], instrument="Illumina NovaSeq 6000")
+    edited = prepare(sheet, out=out).rows[0].fingerprint
+    assert edited != resized
+    read = prepare(sheet, out=out).rows[0].read
+    data.unlink()
+    assert row_fingerprint(read, tmp_path) != edited
+
+
 # ---------------------------------------------------------------------------
 # plan_run
 # ---------------------------------------------------------------------------
 
 
-def done(alias, status, environment, row=2):
-    return TaskResult(
-        object_type="reads",
-        alias=alias,
-        status=status,
-        accessions={"run": "ERR1"} if status is Status.SUBMITTED else {},
-        environment=environment,
-        row=row,
-    )
+def write_records(out: Path, *records: TaskResult) -> None:
+    write_ledger(out / "results.tsv", records)
 
 
-def test_plan_without_resume(tmp_path):
+def test_plan_without_ledger(tmp_path):
     """Failed rows are decided; the rest are to run."""
     sheet = make_sheet(tmp_path, ["a", "b"], missing=("b",))
-    prepared = prepare(sheet, out=tmp_path / "out")
-    plan = plan_run(prepared, Mode.VALIDATE, Environment.TEST)
+    plan = planned(sheet, tmp_path / "out", Mode.VALIDATE)
     assert [row.name for row in plan.to_run] == ["a"]
     assert plan.decided[3].status is Status.PREFLIGHT_FAILED
     assert plan.count(Status.PREFLIGHT_FAILED) == 1
     assert plan.count(Status.SKIPPED) == 0
+    assert plan.records == {}
 
 
-def test_plan_resume_rules(tmp_path):
-    """Only rows done on the same service with a unique name are skipped."""
+def test_plan_submitted_rows_are_never_sent_again(tmp_path):
+    """A submitted row is skipped in both modes, flagged if changed."""
+    sheet = make_sheet(tmp_path, ["same", "changed", "other", "val"])
+    out = tmp_path / "out"
+    rows = {r.alias: r for r in prepare(sheet, out=out).rows}
+    write_records(
+        out,
+        record("same", Status.SUBMITTED, fingerprint=rows["same"].fingerprint),
+        record("changed", Status.SUBMITTED, fingerprint="old", row=9),
+        record("other", Status.SUBMITTED, PROD),
+        record("val", Status.VALIDATED, fingerprint=rows["val"].fingerprint),
+    )
+    for mode in Mode:
+        plan = planned(sheet, out, mode)
+        assert plan.decided[2].status is Status.SKIPPED
+        assert plan.decided[2].warnings == []
+        changed = plan.decided[3]
+        assert changed.status is Status.SKIPPED
+        assert changed.row == 3
+        assert changed.accessions == {"run": "ERR1"}
+        [warning] = changed.warnings
+        assert "changed since it was submitted to ENA TEST as run ERR1" in (
+            warning
+        )
+        assert "NOT sent again" in warning
+        assert "new experiment_name" in warning
+        assert [r.name for r in plan.to_run][0] == "other"
+    assert [r.name for r in planned(sheet, out).to_run] == ["other", "val"]
+    validate = planned(sheet, out, Mode.VALIDATE)
+    assert [r.name for r in validate.to_run] == ["other"]
+    rerun = planned(sheet, out, Mode.VALIDATE, rerun=True)
+    assert [r.name for r in rerun.to_run] == ["other", "val"]
+    assert rerun.decided[2].status is Status.SKIPPED
+
+
+def test_plan_validated_row_changed_or_unknown_is_validated_again(tmp_path):
+    """A validation counts only for the same fingerprint."""
+    sheet = make_sheet(tmp_path, ["a", "b"])
+    out = tmp_path / "out"
+    write_records(
+        out,
+        record("a", Status.VALIDATED, fingerprint="stale"),
+        record("b", Status.VALIDATED),
+    )
+    plan = planned(sheet, out, Mode.VALIDATE)
+    assert [r.name for r in plan.to_run] == ["a", "b"]
+
+
+def test_plan_old_submission_without_fingerprint_is_not_flagged(tmp_path):
+    """A record from before fingerprints is skipped without a warning."""
+    sheet = make_sheet(tmp_path, ["a"])
+    out = tmp_path / "out"
+    write_records(out, record("a", Status.SUBMITTED))
+    plan = planned(sheet, out)
+    assert plan.decided[2].status is Status.SKIPPED
+    assert plan.decided[2].warnings == []
+
+
+def test_plan_failed_row_keeps_and_mentions_submission(tmp_path):
+    """A submitted row now failing local checks says its record is kept."""
+    sheet = make_sheet(tmp_path, ["a", "b"], missing=("a", "b"))
+    out = tmp_path / "out"
+    write_records(out, record("a", Status.SUBMITTED))
+    plan = planned(sheet, out)
+    failed = plan.decided[2]
+    assert failed.status is Status.PREFLIGHT_FAILED
+    assert "Already submitted to ENA TEST" in failed.notes[-1]
+    assert "as run ERR1" in failed.notes[-1]
+    assert "record is kept in results.tsv" in failed.notes[-1]
+    assert plan.decided[3].notes == []
+
+
+def test_plan_unparsable_row_never_matches_a_record(tmp_path):
+    """An unreadable row sharing a submitted row's name is separate."""
     sheet = make_sheet(
-        tmp_path,
-        ["a", "b", "c", "dup", "dup", "gone"],
-        missing=("gone",),
+        tmp_path, ["a"], rows=[{"experiment_name": "a", "library_source": "X"}]
     )
-    prepared = prepare(sheet, out=tmp_path / "out")
-    write_ledger(
-        prepared.layout.results,
-        [
-            done("a", Status.SUBMITTED, Environment.TEST, row=9),
-            done("b", Status.SUBMITTED, Environment.PRODUCTION),
-            done("c", Status.FAILED, Environment.TEST),
-            done("dup", Status.SUBMITTED, Environment.TEST),
-            done("gone", Status.SUBMITTED, Environment.TEST),
-        ],
-    )
-    plan = plan_run(prepared, Mode.SUBMIT, Environment.TEST, resume=True)
-    assert [row.name for row in plan.to_run] == ["b", "c"]
-    skipped = plan.decided[2]
-    assert skipped.status is Status.SKIPPED
-    assert skipped.row == 2
-    assert skipped.original_status is Status.SUBMITTED
-    assert skipped.accessions == {"run": "ERR1"}
-    assert plan.decided[5].status is Status.PREFLIGHT_FAILED
-    assert plan.decided[6].status is Status.PREFLIGHT_FAILED
-    # done earlier, data files gone since: still skipped
-    assert plan.decided[7].status is Status.SKIPPED
+    out = tmp_path / "out"
+    write_records(out, record("a", Status.SUBMITTED))
+    plan = planned(sheet, out)
+    assert plan.decided[2].status is Status.SKIPPED
+    assert plan.decided[3].alias == "row 3"
+    assert plan.decided[3].status is Status.PREFLIGHT_FAILED
+    assert not any("Already submitted" in n for n in plan.decided[3].notes)
 
 
-def test_plan_resume_validated_does_not_count_for_submit(tmp_path):
-    """A validated row is done for validate, not for submit."""
+def test_plan_bad_ledger(tmp_path):
+    """An unreadable ledger is a setup error and is never overwritten."""
     sheet = make_sheet(tmp_path, ["a"])
-    prepared = prepare(sheet, out=tmp_path / "out")
-    write_ledger(
-        prepared.layout.results,
-        [done("a", Status.VALIDATED, Environment.TEST)],
-    )
-    assert plan_run(
-        prepared, Mode.VALIDATE, Environment.TEST, resume=True
-    ).decided
-    assert plan_run(
-        prepared, Mode.SUBMIT, Environment.TEST, resume=True
-    ).to_run
-
-
-def test_plan_resume_bad_ledger(tmp_path):
-    """An unreadable ledger is a setup error with advice."""
-    sheet = make_sheet(tmp_path, ["a"])
-    prepared = prepare(sheet, out=tmp_path / "out")
-    prepared.layout.results.write_text("not\ta\tledger\n")
-    with pytest.raises(SetupError, match="--resume"):
-        plan_run(prepared, Mode.SUBMIT, Environment.TEST, resume=True)
-
-
-def test_plan_resume_without_ledger(tmp_path):
-    """Resuming without an earlier ledger runs everything."""
-    sheet = make_sheet(tmp_path, ["a"])
-    prepared = prepare(sheet, out=tmp_path / "out")
-    plan = plan_run(prepared, Mode.SUBMIT, Environment.TEST, resume=True)
-    assert len(plan.to_run) == 1
+    out = tmp_path / "out"
+    out.mkdir()
+    (out / "results.tsv").write_text("not\ta\tledger\n")
+    with pytest.raises(SetupError, match="never overwritten"):
+        planned(sheet, out)
 
 
 # ---------------------------------------------------------------------------
@@ -323,13 +450,14 @@ def test_execute_runs_rows_and_writes_reports(
     sheet = make_sheet(
         tmp_path / "d", ["a", "bad", "flaky", "nofile"], missing=("nofile",)
     )
-    prepared = prepare(sheet, out=tmp_path / "out")
-    plan = plan_run(prepared, Mode.VALIDATE, Environment.TEST)
+    out = tmp_path / "out"
+    plan = planned(sheet, out, Mode.VALIDATE)
     seen_ledgers = []
     started = []
+    ready = []
 
     def on_result(result):
-        seen_ledgers.append(read_ledger(prepared.layout.results))
+        seen_ledgers.append(read_ledger(plan.prepared.layout.results))
 
     outcome = execute(
         plan,
@@ -337,9 +465,11 @@ def test_execute_runs_rows_and_writes_reports(
         jobs=2,
         retries=1,
         backend_version="11.0.0",
+        on_ready=ready.append,
         on_start=lambda task: started.append(task.alias),
         on_result=on_result,
     )
+    assert ready == [None]
     assert statuses(outcome.results) == {
         "a": Status.VALIDATED,
         "bad": Status.FAILED,
@@ -347,29 +477,30 @@ def test_execute_runs_rows_and_writes_reports(
         "nofile": Status.PREFLIGHT_FAILED,
     }
     assert [r.row for r in outcome.results] == [2, 3, 4, 5]
-    assert all(r.environment is Environment.TEST for r in outcome.results)
+    assert all(r.environment is TEST for r in outcome.results)
     assert sorted(started) == ["a", "bad", "flaky"]
-    # the ledger grows as rows finish
     assert [len(ledger) for ledger in seen_ledgers] == [2, 3, 4]
-    ledger = read_ledger(outcome.ledger)
-    assert ledger[("reads", "flaky")].attempts == 2
-    assert ledger[("reads", "a")].environment is Environment.TEST
+    ledger = ledger_of(out)
+    rows = {r.alias: r for r in plan.prepared.rows}
+    assert ledger[("reads", "flaky", TEST)].attempts == 2
+    assert ledger[("reads", "a", TEST)].fingerprint == rows["a"].fingerprint
+    assert ledger[("reads", "nofile", TEST)].fingerprint is None
     report = outcome.report.read_text()
     assert "11.0.0" in report
     assert "Invalid quality score" in report
     assert outcome.archived is None
+    assert outcome.ledger_error is outcome.report_error is None
     assert not outcome.summary.ok
-    assert outcome.info.command == "validate"
     calls = fake_webin.invocations()
     dirs = {
         next(a for a in c["argv"] if a.startswith("-outputDir="))
         for c in calls
     }
     assert dirs == {
-        f"-outputDir={prepared.layout.webin_dir(Environment.TEST, n)}"
+        f"-outputDir={plan.prepared.layout.webin_dir(TEST, n)}"
         for n in ("a", "bad", "flaky")
     }
-    logs = prepared.layout.root / "logs" / "test"
+    logs = plan.prepared.layout.root / "logs" / "test"
     assert sorted(p.name for p in logs.iterdir()) == [
         "a.log",
         "bad.log",
@@ -377,11 +508,65 @@ def test_execute_runs_rows_and_writes_reports(
     ]
 
 
+def test_execute_ledger_is_cumulative(fake_webin, webin_settings, tmp_path):
+    """Other services' lines and rows not in the sheet are kept as is."""
+    sheet = make_sheet(tmp_path, ["a"])
+    out = tmp_path / "out"
+    write_records(
+        out,
+        record("gone", Status.SUBMITTED, accessions={"run": "ERR7"}, row=2),
+        record("a", Status.SUBMITTED, PROD, accessions={"run": "ERR8"}),
+    )
+    before = (out / "results.tsv").read_text().splitlines()
+    outcome = run_once(sheet, out, webin_settings)
+    after = (out / "results.tsv").read_text().splitlines()
+    assert after[: len(before)] == before
+    assert len(after) == len(before) + 1
+    ledger = ledger_of(out)
+    assert ledger[("reads", "a", TEST)].status is Status.SUBMITTED
+    assert ledger[("reads", "a", PROD)].accessions == {"run": "ERR8"}
+    assert statuses(outcome.results) == {"a": Status.SUBMITTED}
+    assert "gone" not in outcome.report.read_text()
+
+
+def test_execute_never_downgrades_a_submission(
+    fake_webin, webin_settings, tmp_path
+):
+    """A submitted row stays submitted in the ledger whatever happens."""
+    sheet = make_sheet(tmp_path, ["a", "b"])
+    out = tmp_path / "out"
+    run_once(sheet, out, webin_settings)
+    submitted = (out / "results.tsv").read_text()
+    for name in ("a", "b"):
+        for mate in (1, 2):
+            (tmp_path / f"{name}_{mate}.fastq.gz").unlink()
+    outcome = run_once(sheet, out, webin_settings)
+    assert set(statuses(outcome.results).values()) == {Status.PREFLIGHT_FAILED}
+    assert (out / "results.tsv").read_text() == submitted
+    validate = run_once(sheet, out, webin_settings, Mode.VALIDATE)
+    assert set(statuses(validate.results).values()) == {
+        Status.PREFLIGHT_FAILED
+    }
+    assert (out / "results.tsv").read_text() == submitted
+
+
+def test_execute_validated_record_is_replaced(
+    fake_webin, webin_settings, tmp_path
+):
+    """A validation record gives way to any newer outcome."""
+    sheet = make_sheet(tmp_path, ["a"])
+    out = tmp_path / "out"
+    run_once(sheet, out, webin_settings, Mode.VALIDATE)
+    fake_webin.set_scenarios({"a": "validation_error"})
+    plan = plan_run(prepare(sheet, out=out), Mode.VALIDATE, TEST, rerun=True)
+    execute(plan, webin_settings)
+    assert ledger_of(out)[("reads", "a", TEST)].status is Status.FAILED
+
+
 def test_execute_nothing_to_run_needs_no_settings(tmp_path):
     """With every row failing local checks nothing is sent."""
     sheet = make_sheet(tmp_path, ["a", "b"], missing=("a", "b"))
-    prepared = prepare(sheet, out=tmp_path / "out")
-    plan = plan_run(prepared, Mode.SUBMIT, Environment.PRODUCTION)
+    plan = planned(sheet, tmp_path / "out", Mode.SUBMIT, PROD)
     outcome = execute(plan, None)
     assert statuses(outcome.results) == {
         "a": Status.PREFLIGHT_FAILED,
@@ -389,7 +574,7 @@ def test_execute_nothing_to_run_needs_no_settings(tmp_path):
     }
     assert outcome.report.is_file()
     assert "Failed local checks" in outcome.report.read_text()
-    assert outcome.info.environment is Environment.PRODUCTION
+    assert outcome.info.environment is PROD
 
 
 def test_execute_rejects_missing_or_mismatched_settings(
@@ -397,46 +582,94 @@ def test_execute_rejects_missing_or_mismatched_settings(
 ):
     """Settings are required to run rows, and must match the service."""
     sheet = make_sheet(tmp_path, ["a"])
-    prepared = prepare(sheet, out=tmp_path / "out")
-    plan = plan_run(prepared, Mode.SUBMIT, Environment.PRODUCTION)
+    plan = planned(sheet, tmp_path / "out", Mode.SUBMIT, PROD)
     with pytest.raises(ValueError, match="required"):
         execute(plan, None)
     with pytest.raises(ValueError, match="different service"):
         execute(plan, webin_settings)
 
 
-def test_execute_archives_earlier_reports(
+def test_execute_rejects_unencodable_password_before_writing(
     fake_webin, webin_settings, tmp_path
 ):
-    """Earlier results.tsv and report.md are moved, not overwritten."""
+    """A password that is not valid text stops the run, writing nothing."""
     sheet = make_sheet(tmp_path, ["a"])
-    prepared = prepare(sheet, out=tmp_path / "out")
-    plan = plan_run(prepared, Mode.VALIDATE, Environment.TEST)
-    first = execute(plan, webin_settings)
+    out = tmp_path / "out"
+    run_once(sheet, out, webin_settings, Mode.VALIDATE)
+    ledger = (out / "results.tsv").read_bytes()
+    bad = dataclasses.replace(
+        webin_settings,
+        credentials=Credentials(username="Webin-1", password="pw\udcff"),
+    )
+    with pytest.raises(SetupError, match="password"):
+        run_once(sheet, out, bad, Mode.VALIDATE)
+    assert (out / "results.tsv").read_bytes() == ledger
+    assert not (out / "history").exists()
+    assert len(fake_webin.invocations()) == 1
+
+
+def test_check_credentials():
+    """User name and password must be encodable as UTF-8."""
+    check_credentials(Credentials("Webin-1", "pässwörd"))
+    with pytest.raises(SetupError, match="user name"):
+        check_credentials(Credentials("Webin-\udc80", "pw"))
+
+
+def test_execute_copies_history(fake_webin, webin_settings, tmp_path):
+    """Earlier results are copied to history; originals stay in place."""
+    sheet = make_sheet(tmp_path, ["a", "b"])
+    out = tmp_path / "out"
+    fake_webin.set_scenarios({"b": "validation_error"})
+    first = run_once(sheet, out, webin_settings, Mode.VALIDATE)
     old_report = first.report.read_text()
-    archived = []
-    second = execute(plan, webin_settings, on_archive=archived.append)
-    assert second.archived == archived[0]
-    assert archived[0].parent == prepared.layout.history
-    assert (archived[0] / "report.md").read_text() == old_report
-    assert (archived[0] / "results.tsv").is_file()
+    old_ledger = first.ledger.read_text()
+    ready = []
+    second = run_once(
+        sheet, out, webin_settings, Mode.VALIDATE, on_ready=ready.append
+    )
+    assert second.archived == ready[0]
+    assert ready[0].parent == out / "history"
+    assert (ready[0] / "report.md").read_text() == old_report
+    assert (ready[0] / "results.tsv").read_text() == old_ledger
     assert second.report.is_file()
 
 
-def test_archive_previous_unique_dirs(tmp_path):
-    """Two archives in the same second get distinct directories."""
+def test_archive_previous_copies_once_and_never_overwrites(tmp_path):
+    """Unchanged files are not copied again; copies get new folders."""
     layout = OutputLayout(tmp_path)
     when = datetime(2026, 1, 2, 3, 4, 5)
     assert archive_previous(layout, when) is None
     layout.report.write_text("one")
     first = archive_previous(layout, when)
+    assert first.name == "20260102-030405"
+    assert layout.report.read_text() == "one"
+    assert archive_previous(layout, when) is None
     layout.results.write_text("two")
     second = archive_previous(layout, when)
-    assert first.name == "20260102-030405"
     assert second.name == "20260102-030405-2"
     assert (first / "report.md").read_text() == "one"
+    assert sorted(p.name for p in first.iterdir()) == ["report.md"]
     assert (second / "results.tsv").read_text() == "two"
-    assert not layout.report.exists()
+    assert archive_previous(layout, when) is None
+    layout.report.write_text("three")
+    for number in range(3, 11):
+        layout.report.write_text(f"v{number}")
+        assert archive_previous(layout, when).name == (
+            f"20260102-030405-{number}"
+        )
+    # -10 is newer than -9 although it sorts first as text
+    assert archive_previous(layout, when) is None
+    (layout.history / "not-a-stamp").mkdir()
+    assert archive_previous(layout, when) is None
+
+
+def test_archive_previous_failure_is_a_setup_error(tmp_path):
+    """If history cannot be written, nothing else happens."""
+    layout = OutputLayout(tmp_path)
+    layout.results.write_text("x")
+    layout.history.write_text("in the way")
+    with pytest.raises(SetupError, match="Nothing was changed"):
+        archive_previous(layout, datetime(2026, 1, 1))
 
 
 def test_execute_unexpected_error_writes_reports(
@@ -445,18 +678,43 @@ def test_execute_unexpected_error_writes_reports(
     """An exception mid-run still leaves the ledger and report behind."""
     fake_webin.set_scenarios({"slow": {"outcome": "ok", "sleep": 30}})
     sheet = make_sheet(tmp_path, ["a", "slow"])
-    prepared = prepare(sheet, out=tmp_path / "out")
-    plan = plan_run(prepared, Mode.SUBMIT, Environment.TEST)
+    plan = planned(sheet, tmp_path / "out")
 
     def boom(result):
         raise RuntimeError("display broke")
 
     with pytest.raises(RuntimeError, match="display broke"):
         execute(plan, webin_settings, jobs=2, on_result=boom)
-    ledger = read_ledger(prepared.layout.results)
-    assert ledger[("reads", "a")].status is Status.SUBMITTED
-    assert ledger[("reads", "slow")].status is Status.CANCELLED
-    assert "interrupted" in prepared.layout.report.read_text()
+    ledger = ledger_of(tmp_path / "out")
+    assert ledger[("reads", "a", TEST)].status is Status.SUBMITTED
+    assert ledger[("reads", "slow", TEST)].status is Status.CANCELLED
+    assert "interrupted" in plan.prepared.layout.report.read_text()
+
+
+def test_execute_failure_before_first_write_keeps_record(
+    fake_webin, webin_settings, tmp_path, monkeypatch
+):
+    """A failure between planning and the first write loses no record."""
+    sheet = make_sheet(tmp_path, ["a", "b"])
+    out = tmp_path / "out"
+    write_records(
+        out,
+        record("a", Status.SUBMITTED, accessions={"run": "ERR5"}),
+        record("x", Status.SUBMITTED, PROD, accessions={"run": "ERR6"}),
+    )
+
+    def broken(*args, **kwargs):
+        raise RuntimeError("cannot build task")
+
+    monkeypatch.setattr(workflow, "WebinCliTask", broken)
+    with pytest.raises(RuntimeError, match="cannot build task"):
+        run_once(sheet, out, webin_settings)
+    ledger = ledger_of(out)
+    assert ledger[("reads", "a", TEST)].accessions == {"run": "ERR5"}
+    assert ledger[("reads", "x", PROD)].accessions == {"run": "ERR6"}
+    assert ledger[("reads", "b", TEST)].status is Status.CANCELLED
+    assert fake_webin.invocations() == []
+    assert (out / "report.md").is_file()
 
 
 def test_execute_keyboard_interrupt_cancels(
@@ -465,8 +723,6 @@ def test_execute_keyboard_interrupt_cancels(
     """Ctrl-C mid-run cancels the rest and still writes both files."""
     fake_webin.set_scenarios({"a": "ok", "*": {"outcome": "ok", "sleep": 30}})
     sheet = make_sheet(tmp_path, ["a", "b", "c"])
-    prepared = prepare(sheet, out=tmp_path / "out")
-    plan = plan_run(prepared, Mode.SUBMIT, Environment.TEST)
     raised = []
 
     def interrupt(result):
@@ -474,7 +730,9 @@ def test_execute_keyboard_interrupt_cancels(
             raised.append(result.alias)
             raise KeyboardInterrupt
 
-    outcome = execute(plan, webin_settings, jobs=1, on_result=interrupt)
+    outcome = run_once(
+        sheet, tmp_path / "out", webin_settings, jobs=1, on_result=interrupt
+    )
     assert outcome.info.interrupted
     assert statuses(outcome.results) == {
         "a": Status.SUBMITTED,
@@ -482,7 +740,7 @@ def test_execute_keyboard_interrupt_cancels(
         "c": Status.CANCELLED,
     }
     ledger = read_ledger(outcome.ledger)
-    assert ledger[("reads", "c")].status is Status.CANCELLED
+    assert ledger[("reads", "c", TEST)].status is Status.CANCELLED
     assert "interrupted" in outcome.report.read_text()
 
 
@@ -492,8 +750,6 @@ def test_execute_keeps_results_when_callback_breaks_while_draining(
     """Results reach the ledger even if the callback dies after Ctrl-C."""
     fake_webin.set_scenarios({"a": "ok", "*": {"outcome": "ok", "sleep": 30}})
     sheet = make_sheet(tmp_path, ["a", "b", "c"])
-    prepared = prepare(sheet, out=tmp_path / "out")
-    plan = plan_run(prepared, Mode.VALIDATE, Environment.TEST)
     calls = []
 
     def callback(result):
@@ -502,15 +758,101 @@ def test_execute_keeps_results_when_callback_breaks_while_draining(
             raise KeyboardInterrupt
         raise RuntimeError("display broke while draining")
 
-    outcome = execute(plan, webin_settings, jobs=1, on_result=callback)
+    outcome = run_once(
+        sheet,
+        tmp_path / "out",
+        webin_settings,
+        Mode.VALIDATE,
+        jobs=1,
+        on_result=callback,
+    )
     assert outcome.info.interrupted
     assert statuses(outcome.results) == {
         "a": Status.VALIDATED,
         "b": Status.CANCELLED,
         "c": Status.CANCELLED,
     }
-    assert all(r.environment is Environment.TEST for r in outcome.results)
+    assert all(r.environment is TEST for r in outcome.results)
     assert len(read_ledger(outcome.ledger)) == 3
+
+
+def test_execute_final_writes_survive_repeated_ctrl_c(
+    fake_webin, webin_settings, tmp_path, monkeypatch
+):
+    """Ctrl-C while the files are written does not stop the writing."""
+    sheet = make_sheet(tmp_path, ["a"])
+    real = workflow.write_report
+    presses = []
+
+    def interrupted_once(*args):
+        if len(presses) < 2:
+            presses.append(1)
+            raise KeyboardInterrupt
+        real(*args)
+
+    monkeypatch.setattr(workflow, "write_report", interrupted_once)
+    outcome = run_once(sheet, tmp_path / "out", webin_settings)
+    assert len(presses) == 2
+    assert outcome.report.is_file()
+    assert statuses(outcome.results) == {"a": Status.SUBMITTED}
+
+
+def test_execute_write_failures_are_reported(
+    fake_webin, webin_settings, tmp_path, monkeypatch
+):
+    """Ledger failures warn once; ledger and report fail independently."""
+    sheet = make_sheet(tmp_path, ["a", "b", "c"])
+    real_ledger = workflow.write_ledger
+    writes = []
+
+    def no_ledger(path, results):
+        writes.append(path)
+        if len(writes) == 1:
+            real_ledger(path, results)
+        else:
+            raise OSError("disk full")
+
+    monkeypatch.setattr(workflow, "write_ledger", no_ledger)
+    warnings = []
+    outcome = run_once(
+        sheet, tmp_path / "out", webin_settings, on_warning=warnings.append
+    )
+    assert len(warnings) == 1
+    assert "disk full" in warnings[0]
+    assert outcome.ledger_error == "disk full"
+    assert outcome.report_error is None
+    assert outcome.report.is_file()
+    assert len(fake_webin.invocations()) == 3
+
+    def no_report(path, info, results):
+        raise OSError("read-only")
+
+    monkeypatch.setattr(workflow, "write_ledger", real_ledger)
+    monkeypatch.setattr(workflow, "write_report", no_report)
+    fake_webin.set_scenarios({"*": "ok"})
+    other = run_once(
+        make_sheet(tmp_path / "2", ["d"]), tmp_path / "o2", webin_settings
+    )
+    assert other.report_error == "read-only"
+    assert other.ledger_error is None
+    assert ledger_of(tmp_path / "o2")[("reads", "d", TEST)].status is (
+        Status.SUBMITTED
+    )
+
+
+def test_execute_unwritable_ledger_sends_nothing(
+    fake_webin, webin_settings, tmp_path, monkeypatch
+):
+    """If the ledger cannot be written at the start, nothing is sent."""
+    sheet = make_sheet(tmp_path, ["a"])
+
+    def no_ledger(path, results):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(workflow, "write_ledger", no_ledger)
+    with pytest.raises(SetupError, match="Nothing was sent"):
+        run_once(sheet, tmp_path / "out", webin_settings)
+    assert fake_webin.invocations() == []
 
 
 @pytest.mark.parametrize("signum", [signal.SIGTERM, signal.SIGHUP])
@@ -520,32 +862,30 @@ def test_termination_signal_cancels_jvms_and_writes_ledger(
     """SIGTERM/SIGHUP stop running Webin-CLIs and the ledger is kept."""
     fake_webin.set_scenarios({"a": "ok", "hang": "hang"})
     sheet = make_sheet(tmp_path, ["a", "hang"])
-    prepared = prepare(sheet, out=tmp_path / "out")
-    plan = plan_run(prepared, Mode.SUBMIT, Environment.TEST)
 
-    def on_start(task: ReadTask):
+    def on_start(task):
         if task.alias == "hang":
             fake_webin.wait_started(task.output_dir)
             os.kill(os.getpid(), signum)
 
     before = signal.getsignal(signum)
     with interrupt_on_termination() as signals:
-        outcome = execute(plan, webin_settings, jobs=1, on_start=on_start)
+        outcome = run_once(
+            sheet, tmp_path / "out", webin_settings, jobs=1, on_start=on_start
+        )
     assert signal.getsignal(signum) is before
     assert signals.received == signum
     assert outcome.info.interrupted
     assert statuses(outcome.results)["hang"] is Status.CANCELLED
     [call] = [c for c in fake_webin.invocations() if c["name"] == "hang"]
     assert call["killed"] is True
-    ledger = read_ledger(prepared.layout.results)
-    assert ledger[("reads", "a")].status is Status.SUBMITTED
-    assert ledger[("reads", "hang")].status is Status.CANCELLED
+    ledger = ledger_of(tmp_path / "out")
+    assert ledger[("reads", "a", TEST)].status is Status.SUBMITTED
+    assert ledger[("reads", "hang", TEST)].status is Status.CANCELLED
 
 
 def test_interrupt_on_termination_outside_main_thread():
     """In a worker thread no handlers are installed."""
-    import threading
-
     seen = []
 
     def work():
@@ -560,74 +900,36 @@ def test_interrupt_on_termination_outside_main_thread():
     assert seen == [True, (130, "Ctrl-C")]
 
 
-def test_execute_skipped_rows_are_not_run(
-    fake_webin, webin_settings, tmp_path
-):
-    """Resumed rows are carried forward and not launched again."""
-    sheet = make_sheet(tmp_path, ["a", "b"])
-    prepared = prepare(sheet, out=tmp_path / "out")
-    write_ledger(
-        prepared.layout.results,
-        [done("a", Status.VALIDATED, Environment.TEST)],
-    )
-    plan = plan_run(prepared, Mode.VALIDATE, Environment.TEST, resume=True)
-    outcome = execute(plan, webin_settings)
-    assert statuses(outcome.results) == {
-        "a": Status.SKIPPED,
-        "b": Status.VALIDATED,
-    }
-    assert [c["name"] for c in fake_webin.invocations()] == ["b"]
-    assert outcome.archived is not None
-    assert outcome.summary.ok
-
-
 # ---------------------------------------------------------------------------
-# ReadTask and scrubbing
+# Lock
 # ---------------------------------------------------------------------------
 
 
-def test_read_task_scrubs_password_and_stamps_result(
-    fake_webin, webin_settings, tmp_path
-):
-    """A password echoed into Webin-CLI's own files is removed."""
-    fake_webin.set_scenarios({"leak": "leak_password"})
-    manifest = fake_webin.write_manifest(tmp_path / "m", "leak")
-    task = ReadTask(
-        settings_for(webin_settings, Environment.PRODUCTION),
-        Mode.VALIDATE,
-        alias="leak",
-        row=7,
-        manifest=manifest,
-        input_dir=tmp_path,
-        output_dir=tmp_path / "webin",
-        log_path=tmp_path / "leak.log",
-    )
-    result = task.run()
-    task.cancel()
-    assert result.row == 7
-    assert result.environment is Environment.PRODUCTION
-    assert result.status is Status.FAILED
-    for path in tmp_path.rglob("*"):
-        if path.is_file():
-            assert fake_webin.password.encode() not in path.read_bytes()
-    report = (tmp_path / "webin" / "webin-cli.report").read_text()
-    assert "********" in report
+def test_lock_output_is_exclusive(tmp_path):
+    """A second lock on the same folder fails until the first is gone."""
+    out = tmp_path / "new" / "out"
+    with lock_output(out):
+        assert (out / ".lock").is_file()
+        with (
+            pytest.raises(SetupError, match="Another bulk-webincli run"),
+            lock_output(out),
+        ):
+            pass  # pragma: no cover
+        with lock_output(tmp_path / "other"):
+            pass
+    with lock_output(out):
+        pass
 
 
-def test_scrub_directory_edge_cases(tmp_path):
-    """Missing dirs and empty secrets are ignored; links not followed."""
-    assert scrub_directory(tmp_path / "missing", "pw") == []
-    target = tmp_path / "outside.txt"
-    target.write_text("pw here")
-    inside = tmp_path / "dir"
-    inside.mkdir()
-    (inside / "link.txt").symlink_to(target)
-    (inside / "binary.bin").write_bytes(b"\xff\xfepw\x00")
-    assert scrub_directory(inside, "") == []
-    changed = scrub_directory(inside, "pw")
-    assert changed == [inside / "binary.bin"]
-    assert (inside / "binary.bin").read_bytes() == b"\xff\xfe********\x00"
-    assert target.read_text() == "pw here"
+def test_lock_output_unusable_folder(tmp_path):
+    """A folder that cannot be created is a setup error."""
+    blocker = tmp_path / "file"
+    blocker.write_text("x")
+    with (
+        pytest.raises(SetupError, match="--out"),
+        lock_output(blocker / "out"),
+    ):
+        pass  # pragma: no cover
 
 
 # ---------------------------------------------------------------------------
