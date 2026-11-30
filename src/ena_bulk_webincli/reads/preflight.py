@@ -7,8 +7,11 @@ that exist, are readable, look like what their names say and are used
 only once.
 """
 
+import bz2
+import gzip
 import re
 import stat
+import zlib
 from collections.abc import Sequence
 from pathlib import Path
 
@@ -20,6 +23,13 @@ _GZIP = ("gzip", b"\x1f\x8b")
 _BZIP2 = ("bzip2", b"BZh")
 _BAM = ("BAM (BGZF/gzip)", b"\x1f\x8b")
 _CRAM = ("CRAM", b"CRAM")
+
+_SMALL_FILE: int = 64 * 1024
+"""FASTQ files up to this many bytes are read to see if they hold reads.
+
+A compressed file with nothing in it is a few dozen bytes, so larger
+files are not worth decompressing here.
+"""
 
 _ONLY_DOTS = re.compile(r"[._]*")
 """Safe names made only of these cannot name a folder of their own."""
@@ -192,7 +202,38 @@ def _check_file(file: ReadFile, path: Path, data_dir: Path) -> str | None:
             f" the {signature[0]} signature{where}; check that it was"
             " compressed or converted correctly and not just renamed"
         )
+    small = file.kind is FileKind.FASTQ and info.st_size <= _SMALL_FILE
+    if small and _has_no_reads(path, signature):
+        packed = f"an empty {signature[0]} file" if signature else "blank"
+        return (
+            f"{label} contains no reads (it is {packed}); ENA does not"
+            " accept it, so remove the row, or find out why the file is"
+            " empty"
+        )
     return None
+
+
+def _has_no_reads(path: Path, signature: tuple[str, bytes] | None) -> bool:
+    """Tell whether a small FASTQ file certainly holds nothing.
+
+    Args:
+        path: The file; small enough to read whole.
+        signature: Its compression, as given by :func:`_signature`.
+
+    Returns:
+        True if the file was read (and decompressed) without error and
+        held only white space. False if it has content or could not be
+        read: a damaged file is left for Webin-CLI to report.
+    """
+    try:
+        data = path.read_bytes()
+        if signature == _GZIP:
+            data = gzip.decompress(data)
+        elif signature == _BZIP2:
+            data = bz2.decompress(data)
+    except (OSError, EOFError, ValueError, zlib.error):
+        return False
+    return not data.strip()
 
 
 def _check_files(

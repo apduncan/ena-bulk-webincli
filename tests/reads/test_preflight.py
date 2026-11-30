@@ -1,9 +1,11 @@
+import bz2
 import gzip
 import os
 from pathlib import Path
 
 import pytest
 
+from ena_bulk_webincli.reads import preflight
 from ena_bulk_webincli.reads.model import FileKind, ReadFile, ReadRow
 from ena_bulk_webincli.reads.preflight import check_rows, resolve_file
 
@@ -198,6 +200,64 @@ def test_check_rows_empty_file(tmp_path):
     write(tmp_path, "a.fq.gz", b"")
     problems = check_rows([row(2, "a", "a.fq.gz")], tmp_path)
     assert problems[2][0].startswith("FASTQ file 'a.fq.gz' is empty")
+
+
+# What a sequencer writes for a sample without reads: 20 bytes.
+EMPTY_GZ = gzip.compress(b"", mtime=0)
+
+
+@pytest.mark.parametrize(
+    ("name", "data", "packed"),
+    [
+        ("a.fastq.gz", EMPTY_GZ, "an empty gzip file"),
+        ("a.fq.gz", gzip.compress(b"\n \n", mtime=0), "an empty gzip file"),
+        ("a.fq.gz", EMPTY_GZ + EMPTY_GZ, "an empty gzip file"),
+        ("a.fastq.bz2", bz2.compress(b""), "an empty bzip2 file"),
+        ("a.fastq", b"\n\n", "blank"),
+    ],
+    ids=["gzip", "gzip-blank-lines", "gzip-two-members", "bzip2", "plain"],
+)
+def test_check_rows_fastq_without_reads(tmp_path, name, data, packed):
+    """A FASTQ file holding nothing is reported before it is sent."""
+    write(tmp_path, name, data)
+    problems = check_rows([row(2, "a", name)], tmp_path)
+    assert len(problems[2]) == 1
+    message = problems[2][0]
+    assert message.startswith(f"FASTQ file {name!r} contains no reads")
+    assert f"(it is {packed})" in message
+    assert "remove the row" in message
+
+
+@pytest.mark.parametrize(
+    ("name", "data"),
+    [
+        ("a.fq.gz", gzip.compress(b"@r\nA\n+\nI\n", mtime=0)),
+        ("a.fq.gz", GZ[:-6]),
+        ("a.fq.gz", b"\x1f\x8b not really gzip"),
+        ("a.fq.bz2", bz2.compress(b"@r\nA\n+\nI\n")),
+        ("a.fq.bz2", b"BZh91AY&SY"),
+        ("a.fq", b"@r\nA\n+\nI\n"),
+    ],
+    ids=["gzip", "gzip-cut", "gzip-bad", "bzip2", "bzip2-bad", "plain"],
+)
+def test_check_rows_small_fastq_with_content_passes(tmp_path, name, data):
+    """Small files with reads, or damaged ones, are left to Webin-CLI."""
+    write(tmp_path, name, data)
+    assert check_rows([row(2, "a", name)], tmp_path) == {}
+
+
+def test_check_rows_large_fastq_is_not_decompressed(tmp_path, monkeypatch):
+    """Files above the size limit are not read to look for reads."""
+    monkeypatch.setattr(preflight, "_SMALL_FILE", 10)
+    write(tmp_path, "a.fq.gz", EMPTY_GZ)
+    assert check_rows([row(2, "a", "a.fq.gz")], tmp_path) == {}
+
+
+def test_check_rows_empty_bam_is_not_checked_for_reads(tmp_path):
+    """Only FASTQ files are looked into; BAM is Webin-CLI's business."""
+    write(tmp_path, "a.bam", EMPTY_GZ)
+    rows = [row(2, "a", "a.bam", kind=FileKind.BAM)]
+    assert check_rows(rows, tmp_path) == {}
 
 
 @pytest.mark.skipif(

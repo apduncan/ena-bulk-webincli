@@ -129,7 +129,7 @@ pass `--data-dir` or use absolute paths. Other accepted column names are
 listed in [docs/reference.md](docs/reference.md).
 
 Before anything is sent, every row is checked offline (required values,
-unique names, readable and correctly compressed files, no file used twice).
+unique names, readable, correctly compressed and non-empty files, no file used twice).
 Rows that fail are `PREFLIGHT_FAILED` and never sent; the others carry on.
 
 ## Step by step
