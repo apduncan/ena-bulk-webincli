@@ -121,6 +121,19 @@ hooks; CI will still check the change.
 `.github/workflows/pr-title.yml` (`conventional-title`) checks that the PR
 title is a Conventional Commit.
 
+### Keeping dependencies current
+
+- **Python packages**: Dependabot (`.github/dependabot.yml`) opens one
+  grouped `build:` PR a week updating `pyproject.toml` and `uv.lock`.
+- **Webin-CLI**: the jar is pinned by version and checksum, which
+  Dependabot cannot track. `.github/workflows/webin-cli-watch.yml` runs
+  `scripts/watch_webin_cli.py` every Monday (and on demand from the Actions
+  tab). While a newer release of `enasequence/webin-cli` exists it keeps
+  one open issue labelled `webin-cli-update`: opened when the project
+  falls behind, rewritten (with a comment) if a still newer release
+  appears first, and closed once the pin catches up. It only talks to
+  GitHub. Try it with `python3 scripts/watch_webin_cli.py --dry-run`.
+
 ## Branching
 
 We use [GitHub Flow](https://docs.github.com/en/get-started/using-github/github-flow):
@@ -201,21 +214,21 @@ The pinned Webin-CLI version is changed by hand in a normal PR (usually
 
 ## Repository settings (admin, one-off)
 
-- **Actions** are disabled on new forks. Enable them on the **Actions** tab
-  of the fork.
-- **Settings → Actions → General → Workflow permissions**: enable "Allow
-  GitHub Actions to create and approve pull requests" (needed by
-  release-please).
-- **Settings → General → Pull Requests**: allow squash merging only, with
-  the default commit message set to "Pull request title"; enable
-  "Automatically delete head branches".
+Already set on this repository: Actions enabled and allowed to create pull
+requests (for release-please), squash merging only, issues enabled, and
+the container image public. Still to do:
+
+- **Settings → General → Pull Requests**: set the default squash commit
+  message to "Pull request title" (it is "Commit or pull request title"
+  now, so a one-commit PR would take the commit's message instead), and
+  enable "Automatically delete head branches".
 - **Settings → Rules → Rulesets** (requires a paid GitHub plan for private
   repositories): protect `master`, require a pull request, and require the
   `lint`, `test`, `docker` and `conventional-title` checks.
-- **Container image visibility**: after the first release has pushed the
-  image, open the `ena-bulk-webincli` package (on the repository page under
-  **Packages**, or in your profile's **Packages** tab), choose **Package
-  settings → Change visibility** and make it **Public**, so users can pull
-  it without logging in.
+- **Settings → Advanced Security → Dependabot version updates**: enable
+  (off by default on forks) so `.github/dependabot.yml` takes effect.
+- **Scheduled workflows** are disabled on forks until enabled on the
+  **Actions** tab, and GitHub pauses them after 60 days without repository
+  activity.
 - Release PRs are opened by the Actions bot, so CI does not run on them.
   This is fine, because they only change the version and changelog.

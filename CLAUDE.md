@@ -198,6 +198,10 @@ ruff (`pyproject.toml`) enforces `E`, `W`, `F`, `I`, `N`, `D` (Google),
 - release-please owns the version in `pyproject.toml`, `uv.lock`,
   `ena-bulk-webincli.def`, `.release-please-manifest.json` and
   `CHANGELOG.md`; never edit them by hand.
+- `scripts/watch_webin_cli.py` (weekly workflow) keeps one issue labelled
+  `webin-cli-update` open while a newer Webin-CLI release exists; it reads
+  the pin with a regex on the `WEBIN_CLI_VERSION` line, so keep that line's
+  form (`tests/test_watch_webin_cli.py` checks it).
 - **Bumping Webin-CLI** (one PR): `WEBIN_CLI_VERSION` and
   `WEBIN_CLI_SHA256` in `backends/webin_cli.py` **and** `ARG
   WEBIN_CLI_VERSION` / `ARG WEBIN_CLI_SHA256` in `Dockerfile`;
