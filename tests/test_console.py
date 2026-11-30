@@ -345,6 +345,35 @@ def test_synth_progress(tmp_path, terminal):
 
 
 @pytest.mark.parametrize("terminal", [False, True])
+def test_prepare_progress(terminal):
+    """Preparing shows a bar on a terminal, else one line with the count."""
+    err = make_console(terminal=terminal)
+    ui = Ui(out=make_console(), err=err)
+    with ui.prepare_progress() as on_progress:
+        for done in range(4):
+            on_progress(done, 3)
+    line = "Reading the data files of 3 rows ..."
+    assert (text_of(err).count(line) == 1) is not terminal
+
+
+def test_prepare_progress_says_nothing_without_rows():
+    """No line is printed when no row passed the checks."""
+    err = make_console()
+    with Ui(out=make_console(), err=err).prepare_progress() as on_progress:
+        on_progress(0, 0)
+    assert text_of(err) == ""
+
+
+def test_prepare_progress_counts_one_row():
+    """A single row is not called 'rows'."""
+    err = make_console()
+    with Ui(out=make_console(), err=err).prepare_progress() as on_progress:
+        on_progress(0, 1)
+        on_progress(1, 1)
+    assert text_of(err).strip() == "Reading the data files of 1 row ..."
+
+
+@pytest.mark.parametrize("terminal", [False, True])
 def test_download_display(terminal):
     """Download progress is drawn only on a terminal."""
     err = make_console(terminal=terminal)

@@ -281,7 +281,10 @@ def check(
         with workflow.lock_output(workflow.output_dir(sheet, out)) as lock:
             if lock.warning is not None:
                 ui.warning(lock.warning)
-            prepared = workflow.prepare(sheet, data_dir=data_dir, out=out)
+            with ui.prepare_progress() as on_progress:
+                prepared = workflow.prepare(
+                    sheet, data_dir=data_dir, out=out, on_progress=on_progress
+                )
     except SetupError as exc:
         ui.error(str(exc))
         raise typer.Exit(EXIT_USAGE) from None
@@ -771,9 +774,13 @@ def _run_steps(
     Raises:
         SetupError: On a problem found before anything was written.
     """
-    prepared = workflow.prepare(
-        options.sheet, data_dir=options.data_dir, out=options.out
-    )
+    with ui.prepare_progress() as on_progress:
+        prepared = workflow.prepare(
+            options.sheet,
+            data_dir=options.data_dir,
+            out=options.out,
+            on_progress=on_progress,
+        )
     plan = workflow.plan_run(
         prepared,
         mode,

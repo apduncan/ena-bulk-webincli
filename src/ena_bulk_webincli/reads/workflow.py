@@ -52,7 +52,8 @@ import os
 import re
 import shutil
 import time
-from collections.abc import Callable, Iterator, Mapping
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
@@ -123,6 +124,13 @@ _ARCHIVE_RE = re.compile(r"(\d{8}-\d{6})(?:-(\d+))?")
 _FINGERPRINT_RE = re.compile(r"[0-9a-f]{32}:[0-9a-f]{32}")
 _SAMPLE_BYTES = 1024 * 1024
 """Bytes read from each end of a data file for its fingerprint."""
+_PREPARE_THREADS: int = 8
+"""Rows written and fingerprinted at once by :func:`prepare`.
+
+Reading the ends of the data files is waiting on the file system, not
+computing, and on a network drive each read takes long enough for the
+waits to be worth overlapping.
+"""
 _ROW_ALIAS_RE = re.compile(r"row \d+")
 """Alias of a row that could not be parsed."""
 _ERROR_STOP_NOTE: str = (
@@ -437,8 +445,8 @@ class CheckedRow:
         problems: Everything wrong with the row; empty if it passed.
         read: The parsed row, if parsing succeeded.
         manifest: The written manifest, only for rows that passed.
-        fingerprint: Digest of the manifest and the data files' paths,
-            sizes and modification times, only for rows that passed.
+        fingerprint: Digest of the manifest and the data files (see
+            :func:`row_fingerprint`), only for rows that passed.
     """
 
     number: int
@@ -511,7 +519,11 @@ class Prepared:
 
 
 def prepare(
-    sheet: Path, *, data_dir: Path | None = None, out: Path | None = None
+    sheet: Path,
+    *,
+    data_dir: Path | None = None,
+    out: Path | None = None,
+    on_progress: Callable[[int, int], None] | None = None,
 ) -> Prepared:
     """Read the sheet, check it offline and write the manifests.
 
@@ -523,6 +535,10 @@ def prepare(
         data_dir: Directory data file paths are relative to; defaults
             to the sheet's directory.
         out: Output directory; defaults to :func:`default_out_dir`.
+        on_progress: Called from this thread as ``on_progress(done,
+            total)``, first with ``done`` 0 once the number of rows
+            that passed the checks is known, then after each of them
+            has its manifest and fingerprint.
 
     Returns:
         The checked rows and where things are.
@@ -564,6 +580,12 @@ def prepare(
     good, bad = parse_rows((row.number, row.values) for row in table.rows)
     parsed = {read.row: read for read in good}
     problems = check_rows(good, data_dir)
+    written = _write_all(
+        [read for read in good if not problems.get(read.row)],
+        layout,
+        data_dir,
+        on_progress,
+    )
     rows: list[CheckedRow] = []
     for raw in table.rows:
         read = parsed.get(raw.number)
@@ -578,10 +600,7 @@ def prepare(
             )
             continue
         row_problems = tuple(problems.get(raw.number, ()))
-        manifest = fingerprint = None
-        if not row_problems:
-            manifest = _write(read, layout)
-            fingerprint = row_fingerprint(read, data_dir)
+        manifest, fingerprint = written.get(raw.number, (None, None))
         rows.append(
             CheckedRow(
                 number=raw.number,
@@ -596,6 +615,54 @@ def prepare(
     return Prepared(
         sheet=sheet, data_dir=data_dir, layout=layout, rows=tuple(rows)
     )
+
+
+def _write_all(
+    reads: Sequence[ReadRow],
+    layout: OutputLayout,
+    data_dir: Path,
+    on_progress: Callable[[int, int], None] | None,
+) -> dict[int, tuple[Path, str]]:
+    """Write the manifest and take the fingerprint of every good row.
+
+    Several rows are done at once, since nearly all the time goes on
+    opening and reading data files. Rows share no files: their names
+    are unique once the checks have passed.
+
+    Args:
+        reads: The rows that passed the checks.
+        layout: Where outputs go.
+        data_dir: Directory relative data file paths are relative to.
+        on_progress: See :func:`prepare`.
+
+    Returns:
+        Manifest path and fingerprint by row number.
+
+    Raises:
+        SetupError: If a manifest cannot be written.
+    """
+
+    def one(read: ReadRow) -> tuple[Path, str]:
+        """Write and fingerprint one row."""
+        return _write(read, layout), row_fingerprint(read, data_dir)
+
+    total = len(reads)
+    if on_progress is not None:
+        on_progress(0, total)
+    done: dict[int, tuple[Path, str]] = {}
+    pool = ThreadPoolExecutor(
+        max_workers=_PREPARE_THREADS, thread_name_prefix="prepare"
+    )
+    try:
+        futures = {pool.submit(one, read): read.row for read in reads}
+        for future in as_completed(futures):
+            done[futures[future]] = future.result()
+            if on_progress is not None:
+                on_progress(len(done), total)
+    finally:
+        # On an error or Ctrl-C, do not start the rows still queued.
+        pool.shutdown(wait=True, cancel_futures=True)
+    return done
 
 
 def _check_sheet_location(sheet: Path, layout: OutputLayout) -> None:

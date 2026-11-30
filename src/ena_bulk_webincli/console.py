@@ -446,6 +446,33 @@ class Ui:
 
     # -- check -----------------------------------------------------------
 
+    @contextmanager
+    def prepare_progress(self) -> Iterator["_Prepared"]:
+        """Show progress while the sheet is checked and manifests written.
+
+        On a terminal this is a bar that disappears when done; otherwise
+        one line saying how many rows are being read, so that a slow
+        drive does not look like a hang.
+
+        Yields:
+            A callback to pass as ``on_progress`` to ``prepare``.
+        """
+        if not self.err.is_terminal:
+            yield _Prepared(None, None, self.err)
+            return
+        with Progress(
+            SpinnerColumn(),
+            TextColumn("Checking the sheet and data files"),
+            BarColumn(),
+            MofNCompleteColumn(),
+            TimeElapsedColumn(),
+            console=self.err,
+            transient=True,
+        ) as progress:
+            yield _Prepared(
+                progress, progress.add_task("prepare", total=None), self.err
+            )
+
     def check_report(self, prepared: Prepared) -> None:
         """Show the outcome of ``check`` for every row.
 
@@ -843,6 +870,37 @@ class _Advance:
             self.progress.advance(self.task)
         else:
             self.console.print(_plain(f"Generated {sample.name}"))
+
+
+class _Prepared:
+    """Callback showing the progress of ``prepare``.
+
+    Args:
+        progress: The progress display, or None when not a terminal.
+        task: The progress task, or None.
+        console: Where to print a line without a bar.
+    """
+
+    def __init__(
+        self, progress: Progress | None, task: TaskID | None, console: Console
+    ) -> None:
+        """Remember where to report progress."""
+        self.progress = progress
+        self.task = task
+        self.console = console
+
+    def __call__(self, done: int, total: int) -> None:
+        """Record that some rows are ready.
+
+        Args:
+            done: Rows with a manifest and fingerprint so far.
+            total: Rows that passed the local checks.
+        """
+        if self.progress is not None and self.task is not None:
+            self.progress.update(self.task, completed=done, total=total)
+        elif done == 0 and total:
+            rows = "1 row" if total == 1 else f"{total} rows"
+            self.console.print(_plain(f"Reading the data files of {rows} ..."))
 
 
 def _hint(outcome: RunOutcome) -> str | None:

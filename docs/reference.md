@@ -13,6 +13,11 @@ version it is made for.
 Checks the sheet offline and writes the manifests; sends nothing and needs
 no credentials or Java.
 
+The start and end of every data file are read (up to 2 MiB per file,
+several rows at a time) to detect later changes, so on a slow or network
+drive this takes a moment; a progress bar shows how far it is. `validate`
+and `submit` begin with the same step.
+
 | Option | Default | Meaning |
 |---|---|---|
 | `--data-dir DIR` | the sheet's folder | Folder that data file paths in the sheet are relative to |

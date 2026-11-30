@@ -301,6 +301,76 @@ def test_prepare_accepts_sheet_in_out_root(tmp_path):
     assert prepare(sheet, out=out).ok
 
 
+def test_prepare_reports_progress(tmp_path):
+    """Progress counts the rows that passed, starting from zero."""
+    sheet = make_sheet(
+        tmp_path / "data", ["a", "b", "gone"], missing=("gone",)
+    )
+    calls = []
+    prepare(
+        sheet,
+        out=tmp_path / "out",
+        on_progress=lambda done, total: calls.append((done, total)),
+    )
+    assert calls == [(0, 2), (1, 2), (2, 2)]
+
+
+def test_prepare_reports_progress_without_good_rows(tmp_path):
+    """A sheet with no good row still reports that there is nothing."""
+    sheet = make_sheet(tmp_path / "data", ["gone"], missing=("gone",))
+    calls = []
+    prepare(
+        sheet,
+        out=tmp_path / "out",
+        on_progress=lambda done, total: calls.append((done, total)),
+    )
+    assert calls == [(0, 0)]
+
+
+def test_prepare_fingerprints_rows_at_once(tmp_path, monkeypatch):
+    """Several rows are fingerprinted at the same time."""
+    names = [f"s{n}" for n in range(6)]
+    sheet = make_sheet(tmp_path / "data", names)
+    monkeypatch.setattr(workflow, "_PREPARE_THREADS", 3)
+    together = threading.Barrier(3)
+    real = workflow.row_fingerprint
+
+    def slow(read, data_dir):
+        # Passes only if three rows are in here together.
+        together.wait(timeout=10)
+        return real(read, data_dir)
+
+    monkeypatch.setattr(workflow, "row_fingerprint", slow)
+    prepared = prepare(sheet, out=tmp_path / "out")
+    assert [row.name for row in prepared.rows] == names
+    assert all(row.ok and row.fingerprint for row in prepared.rows)
+
+
+def test_prepare_gives_each_row_its_own_fingerprint(tmp_path):
+    """Rows done out of order still get their own manifest and digest."""
+    names = [f"s{n}" for n in range(12)]
+    sheet = make_sheet(tmp_path / "data", names)
+    prepared = prepare(sheet, out=tmp_path / "out")
+    for row in prepared.rows:
+        assert row.manifest.name == f"{row.name}.txt"
+        assert row.fingerprint == row_fingerprint(row.read, prepared.data_dir)
+    assert len({row.fingerprint for row in prepared.rows}) == len(names)
+
+
+def test_prepare_stops_on_a_manifest_that_cannot_be_written(
+    tmp_path, monkeypatch
+):
+    """A write error in a worker is raised as a setup error."""
+    sheet = make_sheet(tmp_path / "data", ["a", "b"])
+
+    def fail(read, directory):
+        raise OSError(28, "No space left on device")
+
+    monkeypatch.setattr(workflow, "write_manifest", fail)
+    with pytest.raises(SetupError, match="No space left"):
+        prepare(sheet, out=tmp_path / "out")
+
+
 def test_row_fingerprint_ignores_location_and_times(tmp_path):
     """Moving, copying or touching the project keeps the fingerprint."""
     sheet = make_sheet(tmp_path / "p", ["a"])

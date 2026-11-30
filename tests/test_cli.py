@@ -120,6 +120,7 @@ def test_cli_check_all_ok(runner, env, tmp_path):
     result = run(runner, "check", sheet)
     assert result.exit_code == 0, result.output
     assert "2 of 2 rows passed" in result.stdout
+    assert "Reading the data files of 2 rows" in result.stderr
     assert "s1_1.fastq.gz" in result.stdout
     assert (out / "manifests" / "s1.txt").is_file()
     assert not (out / "results.tsv").exists()
@@ -177,6 +178,7 @@ def test_cli_validate_happy_path(runner, env, tmp_path):
     out = tmp_path / "out"
     result = run(runner, "validate", sheet, "--out", out, "-j", 2)
     assert result.exit_code == 0, result.output
+    assert "Reading the data files of 3 rows" in result.stderr
     assert ledger_statuses(out, Environment.PRODUCTION) == dict.fromkeys(
         ["s1", "s2", "s3"], Status.VALIDATED
     )
