@@ -43,11 +43,13 @@ look already done.
 """
 
 import contextlib
+import csv
 import dataclasses
 import errno
 import fcntl
 import filecmp
 import hashlib
+import io
 import os
 import re
 import shutil
@@ -68,6 +70,7 @@ from ena_bulk_webincli.core.engine import run_tasks
 from ena_bulk_webincli.core.ledger import (
     LedgerError,
     LedgerKey,
+    atomic_write_text,
     carry_forward,
     is_done,
     is_submitted,
@@ -110,6 +113,12 @@ RESULTS_NAME: str = "results.tsv"
 
 REPORT_NAME: str = "report.md"
 """File name of the report in the output directory."""
+
+ACCESSION_COLUMNS: tuple[tuple[str, str], ...] = (
+    ("experiment_accession", "experiment"),
+    ("run_accession", "run"),
+)
+"""Columns added by :func:`write_accession_table`: header, kind."""
 
 _MEMORY_RE = re.compile(r"(\d+)([kKmMgGtT]?)")
 _MEMORY_UNITS: dict[str, int] = {
@@ -663,6 +672,138 @@ def _write_all(
         # On an error or Ctrl-C, do not start the rows still queued.
         pool.shutdown(wait=True, cancel_futures=True)
     return done
+
+
+@dataclass(frozen=True)
+class AccessionTable:
+    """Outcome of :func:`write_accession_table`.
+
+    Attributes:
+        path: The file written.
+        environment: The service whose accessions were used.
+        total: Number of data rows.
+        missing: Row number and name of every row that has no
+            submission recorded on that service; their accession cells
+            are empty.
+    """
+
+    path: Path
+    environment: Environment
+    total: int
+    missing: tuple[tuple[int, str], ...]
+
+
+def accession_table_path(sheet: Path) -> Path:
+    """Default file for a sheet's accession table.
+
+    Args:
+        sheet: The input sheet.
+
+    Returns:
+        ``<sheet stem>_with_accessions.tsv`` next to the sheet.
+    """
+    sheet = sheet.resolve()
+    return sheet.with_name(f"{sheet.stem}_with_accessions.tsv")
+
+
+def write_accession_table(
+    sheet: Path,
+    environment: Environment,
+    *,
+    out: Path | None = None,
+    to: Path | None = None,
+    force: bool = False,
+) -> AccessionTable:
+    """Write the sheet as a table with its rows' accessions appended.
+
+    Every column and row of the sheet is kept, in order, and the
+    experiment and run accession recorded in ``results.tsv`` for the
+    row on ``environment`` are added as two columns. Only ``SUBMITTED``
+    records count; other rows get empty cells. Nothing else is read or
+    changed, and no network is used.
+
+    Args:
+        sheet: The input sheet.
+        environment: The service whose submissions to list.
+        out: Output directory holding the record; defaults to
+            :func:`default_out_dir`.
+        to: File to write (tab-separated); defaults to
+            :func:`accession_table_path`.
+        force: Replace the file if it exists.
+
+    Returns:
+        What was written and which rows have no accessions.
+
+    Raises:
+        SetupError: If the sheet cannot be read or already has one of
+            the added columns, there is no record, or the file exists
+            (without ``force``), is the sheet itself or cannot be
+            written.
+    """
+    sheet = sheet.resolve()
+    layout = OutputLayout(output_dir(sheet, out))
+    dest = (accession_table_path(sheet) if to is None else to).resolve()
+    if dest == sheet or dest in (layout.results, layout.report):
+        raise SetupError(
+            f"{dest} is the sheet or the record itself; choose another "
+            "file with --to."
+        )
+    if dest.exists() and not force:
+        raise SetupError(
+            f"{dest} already exists. Pass --force to replace it, or "
+            "--to with another file."
+        )
+    try:
+        table = read_table(sheet)
+    except TableError as exc:
+        raise SetupError(str(exc)) from exc
+    added = [header for header, _ in ACCESSION_COLUMNS]
+    taken = {header.strip().lower() for header in table.headers}
+    clash = [header for header in added if header in taken]
+    if clash:
+        raise SetupError(
+            f"{sheet} already has the column(s) {', '.join(clash)}; "
+            "use the sheet that was submitted."
+        )
+    if not layout.results.is_file():
+        raise SetupError(
+            f"No record of submissions found at {layout.results}. Run "
+            "`submit` first, or pass the --out folder that was used."
+        )
+    record = _read_record(layout.results)
+    good, _ = parse_rows((row.number, row.values) for row in table.rows)
+    names = {read.row: read.name for read in good}
+    buffer = io.StringIO()
+    writer = csv.writer(buffer, delimiter="\t", lineterminator="\n")
+    writer.writerow([*table.headers, *added])
+    missing: list[tuple[int, str]] = []
+    for row in table.rows:
+        name = names.get(row.number) or _raw_name(row.values)
+        found = record.get((OBJECT_TYPE, name or "", environment))
+        if found is None or found.status is not Status.SUBMITTED:
+            accessions: Mapping[str, str] = {}
+            missing.append((row.number, name or f"row {row.number}"))
+        else:
+            accessions = found.accessions
+        writer.writerow(
+            [
+                *(row.values.get(header, "") for header in table.headers),
+                *(accessions.get(kind, "") for _, kind in ACCESSION_COLUMNS),
+            ]
+        )
+    try:
+        atomic_write_text(dest, buffer.getvalue())
+    except OSError as exc:
+        raise SetupError(
+            f"Cannot write {dest}: {exc.strerror or exc}. Choose another "
+            "file with --to."
+        ) from exc
+    return AccessionTable(
+        path=dest,
+        environment=environment,
+        total=len(table.rows),
+        missing=tuple(missing),
+    )
 
 
 def _check_sheet_location(sheet: Path, layout: OutputLayout) -> None:

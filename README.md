@@ -174,6 +174,18 @@ Rows that fail are `PREFLIGHT_FAILED` and never sent; the others carry on.
    **Production accessions are permanent**, and the data becomes public
    when the study is released. Keep `report.md` and `results.tsv`.
 
+6. **Get your sheet back with the accessions.** Once a `submit` run ends
+   with every row *Submitted* or *Skipped* (it then suggests this):
+
+   ```bash
+   bulk-webincli accessions reads.tsv
+   ```
+
+   writes `reads_with_accessions.tsv` next to the sheet: the same rows and
+   columns plus `experiment_accession` and `run_accession`. This is the
+   table to keep with your project and to cite from. Add `--test` for the
+   accessions of a TEST rehearsal.
+
 `submit` always needs `--test` or `--production`. **Running a command again
 carries on where it left off**: rows already done on that service are
 skipped, so after fixing some rows you just run the same command again.
@@ -234,7 +246,10 @@ at the end. **report.md** says the same in plain language (excerpt):
 
 **results.tsv** is the lasting record: one line per row per service, kept
 across runs, with the Webin account and the accessions. A `SUBMITTED` line
-is never overwritten. Excerpt (some columns left out):
+is never overwritten. It is the tool's own bookkeeping, so it also holds
+TEST lines, failed rows with their messages and columns used to detect
+changes; for a clean table of your rows and accessions use `bulk-webincli
+accessions` (step 6). Excerpt (some columns left out):
 
 ```text
 alias   row  status     environment  account      accessions

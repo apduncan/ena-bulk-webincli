@@ -34,6 +34,7 @@ from ena_bulk_webincli.reads.workflow import (
     prepare,
     resource_warnings,
     row_fingerprint,
+    write_accession_table,
 )
 
 TEST = Environment.TEST
@@ -1385,3 +1386,169 @@ def test_lock_output_held_message_mentions_leftover_webin_cli(tmp_path):
         lock_output(tmp_path / "out"),
     ):
         pass  # pragma: no cover
+
+
+# ---------------------------------------------------------------------------
+# write_accession_table
+# ---------------------------------------------------------------------------
+
+
+def record_of(sheet: Path, out: Path, lines: list[TaskResult]) -> None:
+    """Write a ledger for ``sheet`` in ``out`` holding ``lines``."""
+    layout = OutputLayout(workflow.output_dir(sheet, out))
+    layout.root.mkdir(parents=True, exist_ok=True)
+    write_ledger(layout.results, lines)
+
+
+def submitted(alias: str, number: int, environment=Environment.PRODUCTION):
+    return TaskResult(
+        object_type="reads",
+        alias=alias,
+        status=Status.SUBMITTED,
+        accessions={
+            "experiment": f"ERX{number}",
+            "run": f"ERR{number}",
+            "submission": f"ERA{number}",
+        },
+        environment=environment,
+        account="Webin-1",
+        row=number,
+    )
+
+
+def test_write_accession_table_appends_two_columns(tmp_path):
+    """Every row keeps its cells and gains its production accessions."""
+    sheet = make_sheet(tmp_path / "data", ["a", "b c"])
+    out = tmp_path / "out"
+    record_of(
+        sheet,
+        out,
+        [
+            submitted("a", 2),
+            submitted("b c", 3),
+            submitted("a", 77, Environment.TEST),
+        ],
+    )
+    before = sheet.read_bytes()
+    table = write_accession_table(sheet, Environment.PRODUCTION, out=out)
+    assert table.path == tmp_path / "data" / "reads_with_accessions.tsv"
+    assert (table.total, table.missing) == (2, ())
+    lines = table.path.read_text().splitlines()
+    original = sheet.read_text().splitlines()
+    assert lines == [
+        original[0] + "\texperiment_accession\trun_accession",
+        original[1] + "\tERX2\tERR2",
+        original[2] + "\tERX3\tERR3",
+    ]
+    assert sheet.read_bytes() == before
+
+
+def test_write_accession_table_uses_the_asked_service(tmp_path):
+    """TEST accessions are listed only when asked for."""
+    sheet = make_sheet(tmp_path / "data", ["a"])
+    out = tmp_path / "out"
+    record_of(
+        sheet, out, [submitted("a", 2), submitted("a", 77, Environment.TEST)]
+    )
+    table = write_accession_table(sheet, Environment.TEST, out=out)
+    assert table.path.read_text().splitlines()[1].endswith("\tERX77\tERR77")
+
+
+def test_write_accession_table_leaves_unsubmitted_rows_empty(tmp_path):
+    """Rows failed, only validated or unknown have empty cells."""
+    sheet = make_sheet(
+        tmp_path / "data",
+        ["done", "failed", "validated", "never"],
+        rows=[{"experiment_name": "broken"}],
+    )
+    out = tmp_path / "out"
+    failed = dataclasses.replace(
+        submitted("failed", 3), status=Status.FAILED, accessions={}
+    )
+    validated = dataclasses.replace(
+        submitted("validated", 4), status=Status.VALIDATED, accessions={}
+    )
+    record_of(sheet, out, [submitted("done", 2), failed, validated])
+    table = write_accession_table(sheet, Environment.PRODUCTION, out=out)
+    assert table.total == 5
+    assert table.missing == (
+        (3, "failed"),
+        (4, "validated"),
+        (5, "never"),
+        (6, "broken"),
+    )
+    lines = table.path.read_text().splitlines()
+    assert lines[1].endswith("\tERX2\tERR2")
+    assert all(line.endswith("\t\t") for line in lines[2:])
+    assert len(lines) == 6
+
+
+def test_write_accession_table_reads_xlsx_and_keeps_empty_cells(tmp_path):
+    """Any supported sheet works; empty cells stay in their column."""
+    openpyxl = pytest.importorskip("openpyxl")
+    data = tmp_path / "data"
+    tsv = make_sheet(data, ["a"], extra_columns=("library_name",))
+    header, row = (line.split("\t") for line in tsv.read_text().splitlines())
+    row[-1] = None
+    book = openpyxl.Workbook()
+    book.active.append(header)
+    book.active.append(row)
+    sheet = data / "reads.xlsx"
+    book.save(sheet)
+    out = tmp_path / "out"
+    record_of(sheet, out, [submitted("a", 2)])
+    table = write_accession_table(sheet, Environment.PRODUCTION, out=out)
+    assert table.path.name == "reads_with_accessions.tsv"
+    lines = [x.split("\t") for x in table.path.read_text().splitlines()]
+    assert lines[0] == [*header, "experiment_accession", "run_accession"]
+    assert lines[1] == [*row[:-1], "", "ERX2", "ERR2"]
+
+
+def test_write_accession_table_refuses_to_overwrite(tmp_path):
+    """An existing file is kept unless --force is given."""
+    sheet = make_sheet(tmp_path / "data", ["a"])
+    out = tmp_path / "out"
+    record_of(sheet, out, [submitted("a", 2)])
+    dest = tmp_path / "mine.tsv"
+    dest.write_text("keep me")
+    with pytest.raises(SetupError, match="already exists"):
+        write_accession_table(sheet, Environment.PRODUCTION, out=out, to=dest)
+    assert dest.read_text() == "keep me"
+    table = write_accession_table(
+        sheet, Environment.PRODUCTION, out=out, to=dest, force=True
+    )
+    assert table.path == dest
+    assert "ERX2" in dest.read_text()
+
+
+def test_write_accession_table_never_writes_over_sheet_or_record(tmp_path):
+    """The sheet and results.tsv cannot be the destination, even forced."""
+    sheet = make_sheet(tmp_path / "data", ["a"])
+    out = tmp_path / "out"
+    record_of(sheet, out, [submitted("a", 2)])
+    for dest in (sheet, out / "results.tsv", out / "report.md"):
+        with pytest.raises(SetupError, match="choose another file"):
+            write_accession_table(
+                sheet, Environment.PRODUCTION, out=out, to=dest, force=True
+            )
+    assert "ERX2" not in sheet.read_text()
+
+
+def test_write_accession_table_needs_a_record(tmp_path):
+    """Without results.tsv the user is told to submit first."""
+    sheet = make_sheet(tmp_path / "data", ["a"])
+    with pytest.raises(SetupError, match="No record of submissions"):
+        write_accession_table(
+            sheet, Environment.PRODUCTION, out=tmp_path / "out"
+        )
+    assert not (tmp_path / "data" / "reads_with_accessions.tsv").exists()
+
+
+def test_write_accession_table_refuses_its_own_output_as_sheet(tmp_path):
+    """A sheet that already has the columns is not extended again."""
+    sheet = make_sheet(tmp_path / "data", ["a"])
+    out = tmp_path / "out"
+    record_of(sheet, out, [submitted("a", 2)])
+    table = write_accession_table(sheet, Environment.PRODUCTION, out=out)
+    with pytest.raises(SetupError, match="already has the column"):
+        write_accession_table(table.path, Environment.PRODUCTION, out=out)

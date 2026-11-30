@@ -365,6 +365,54 @@ def validate(
 
 
 @app.command(
+    epilog="Example: bulk-webincli accessions reads.tsv",
+)
+def accessions(
+    sheet: Sheet,
+    test: Annotated[
+        bool,
+        typer.Option(
+            "--test",
+            help="List accessions from the ENA TEST service (temporary).",
+        ),
+    ] = False,
+    out: Out = None,
+    to: Annotated[
+        Path | None,
+        typer.Option(
+            "--to",
+            help="File to write (tab-separated).",
+            show_default="<sheet name>_with_accessions.tsv next to the sheet",
+            dir_okay=False,
+        ),
+    ] = None,
+    force: Annotated[
+        bool,
+        typer.Option("--force", help="Replace the file if it exists."),
+    ] = False,
+) -> None:
+    """Write the sheet again with experiment and run accessions added.
+
+    Run it once every row is submitted. The accessions of rows
+    submitted to the PRODUCTION service (or TEST with --test) are read
+    from results.tsv in --out and added as two columns to a copy of
+    the sheet; the sheet and the record are not changed. Sends
+    nothing and needs no credentials.
+    """
+    ui = Ui()
+    environment = Environment.TEST if test else Environment.PRODUCTION
+    try:
+        table = workflow.write_accession_table(
+            sheet, environment, out=out, to=to, force=force
+        )
+    except SetupError as exc:
+        ui.error(str(exc))
+        raise typer.Exit(EXIT_USAGE) from None
+    ui.accession_report(table)
+    raise typer.Exit(EXIT_FAILED if table.missing else EXIT_OK)
+
+
+@app.command(
     epilog="Example: bulk-webincli submit reads.tsv --test",
 )
 def submit(

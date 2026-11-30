@@ -44,6 +44,23 @@ PRODUCTION service unless `--test` is given. `submit` needs exactly one of
 | `--timeout MINUTES` | no limit | Advanced. Stop a row whose Webin-CLI has run this long, upload included. A row stopped during `submit` may or may not have reached ENA, is never sent again automatically and must be checked in the Webin portal; see [the README](../README.md#a-row-that-never-finishes) |
 | `--new-record` | off | Advanced, `submit` only. Start a new record in `--out` even though a folder next to it records submissions of rows with the same names |
 
+### `accessions SHEET`
+
+Writes a copy of the sheet with the columns `experiment_accession` and
+`run_accession` appended, taken from the `SUBMITTED` lines of `results.tsv`
+for one service. Every row and column of the sheet is kept, in order; the
+output is tab-separated whatever the sheet's format. The sheet and the
+record are not changed, nothing is sent and no credentials are needed.
+Rows with no submission recorded on that service get empty cells and are
+listed; the exit code is then 1, otherwise 0.
+
+| Option | Default | Meaning |
+|---|---|---|
+| `--test` | | List accessions from the ENA TEST service instead of PRODUCTION |
+| `-o`, `--out DIR` | `webin-runs/<sheet name>` next to the sheet | The output folder the submissions were recorded in |
+| `--to FILE` | `<sheet name>_with_accessions.tsv` next to the sheet | File to write |
+| `--force` | off | Replace the file if it exists |
+
 ### `fetch-jar`
 
 Downloads the pinned Webin-CLI jar from GitHub into the cache and verifies

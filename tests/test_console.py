@@ -18,6 +18,7 @@ from ena_bulk_webincli.console import (
 from ena_bulk_webincli.core.report import RunInfo, summarise
 from ena_bulk_webincli.core.task import Status, TaskResult
 from ena_bulk_webincli.reads.workflow import (
+    AccessionTable,
     RunOutcome,
     plan_run,
     prepare,
@@ -168,6 +169,44 @@ def test_summary_flags_submitted_rows_not_sent_by_this_run(ui):
     assert "1 submitted row was NOT sent by this run" in text
     assert "Needs your attention (1)" in text
     assert "NOT SUBMITTED BY THIS RUN: already in ENA." in text
+
+
+def test_accession_report_lists_rows_without_accessions(ui, tmp_path):
+    """Missing rows are named, at most ten of them."""
+    missing = tuple((n, f"name{n}") for n in range(2, 14))
+    table = AccessionTable(
+        path=tmp_path / "t.tsv",
+        environment=Environment.PRODUCTION,
+        total=20,
+        missing=missing,
+    )
+    ui.accession_report(table)
+    text = " ".join(text_of(ui.out).split())
+    assert "8 of 20 rows have ENA PRODUCTION accessions." in text
+    assert "row 2 (name2)" in text and "row 11 (name11)" in text
+    assert "row 12" not in text
+    assert "and 2 more" in text
+    assert f"Table: {tmp_path / 't.tsv'}" in text
+
+
+def test_summary_suggests_accessions_only_for_a_complete_submit(ui):
+    """Skipped and submitted rows together count as complete."""
+    results = [
+        result("new", Status.SUBMITTED, row=2),
+        result("old", Status.SKIPPED, row=3),
+    ]
+    ui.summary(outcome(results, command="submit"), stopped_by=None)
+    text = " ".join(text_of(ui.out).split())
+    assert "bulk-webincli accessions --test /data/reads.tsv" in text
+    for other in (
+        outcome(results, command="validate"),
+        outcome(results, command="submit", interrupted=True),
+        outcome([*results, result("bad", Status.FAILED)], command="submit"),
+        outcome([], command="submit"),
+    ):
+        quiet = Ui(out=make_console(), err=make_console())
+        quiet.summary(other, stopped_by=None)
+        assert "bulk-webincli accessions" not in text_of(quiet.out)
 
 
 def test_summary_all_ok_has_no_failure_panel(ui):

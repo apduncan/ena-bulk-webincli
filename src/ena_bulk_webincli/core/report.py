@@ -588,6 +588,14 @@ def _next_steps(info: RunInfo, results: Sequence[TaskResult]) -> str:
             "All done. Keep this report and `results.tsv`: they record "
             "the accessions ENA assigned to your data."
         )
+    finished = {Status.SUBMITTED, Status.SKIPPED}
+    if submit and results and not info.interrupted and statuses <= finished:
+        steps.append(
+            "For a copy of your sheet with the experiment and run "
+            "accessions added as columns, run `bulk-webincli accessions "
+            + ("--test " if test else "")
+            + "SHEET` (with the same `--out`, if you gave one)."
+        )
     if submit and test and any(r.accessions for r in results):
         steps.append(
             "Remember that accessions from the TEST service are "

@@ -95,7 +95,8 @@ def test_cli_no_args_shows_help(runner):
 
 
 @pytest.mark.parametrize(
-    "command", ["check", "validate", "submit", "fetch-jar", "synth"]
+    "command",
+    ["check", "validate", "submit", "accessions", "fetch-jar", "synth"],
 )
 def test_cli_help_has_example(runner, command):
     """Every command's help ends with an example."""
@@ -349,6 +350,84 @@ def test_cli_submit_test_service_never_asks_ena(
     result = run(runner, "submit", sheet, "--test", "--out", out)
     assert result.exit_code == 1, result.output
     assert ledger_record(out, "old").status is Status.FAILED
+
+
+def test_cli_accessions_after_a_complete_submit(
+    runner, env, tmp_path, monkeypatch
+):
+    """submit suggests the table; accessions writes it and exits 0."""
+    sheet = make_sheet(tmp_path, ["s1", "s2"])
+    out = tmp_path / "out"
+    done = run(runner, "submit", sheet, "--test", "--out", out)
+    assert done.exit_code == 0, done.output
+    flat = " ".join(done.stdout.split())
+    assert "run: bulk-webincli accessions --test" in flat
+    assert "bulk-webincli accessions --test SHEET" in (
+        (out / "report.md").read_text()
+    )
+    # Needs no credentials, Java or jar.
+    for name in ("WEBIN_USERNAME", "WEBIN_PASSWORD", "WEBIN_CLI_JAR"):
+        monkeypatch.delenv(name)
+    before = len(env.invocations())
+    result = run(runner, "accessions", sheet, "--test", "--out", out)
+    assert result.exit_code == 0, result.output
+    assert "2 of 2 rows have ENA TEST accessions." in result.stdout
+    table = tmp_path / "reads_with_accessions.tsv"
+    assert f"Table: {table}" in " ".join(result.stdout.split())
+    rows = [line.split("\t") for line in table.read_text().splitlines()]
+    assert rows[0][-2:] == ["experiment_accession", "run_accession"]
+    for row, name in zip(rows[1:], ["s1", "s2"], strict=True):
+        record = ledger_record(out, name)
+        assert row[-2:] == [
+            record.accessions["experiment"],
+            record.accessions["run"],
+        ]
+    assert len(env.invocations()) == before
+    again = run(runner, "accessions", sheet, "--test", "--out", out)
+    assert again.exit_code == 2
+    assert "--force" in again.stderr
+    forced = run(runner, "accessions", sheet, "--test", "-o", out, "--force")
+    assert forced.exit_code == 0, forced.output
+
+
+def test_cli_accessions_defaults_to_production(runner, env, tmp_path):
+    """TEST submissions are not listed unless --test is given."""
+    sheet = make_sheet(tmp_path, ["s1"])
+    out = tmp_path / "out"
+    assert run(runner, "submit", sheet, "--test", "-o", out).exit_code == 0
+    result = run(runner, "accessions", sheet, "--out", out)
+    assert result.exit_code == 1, result.output
+    assert "0 of 1 rows have ENA PRODUCTION accessions." in result.stdout
+    assert "row 2 (s1)" in result.stdout
+    line = (tmp_path / "reads_with_accessions.tsv").read_text().splitlines()[1]
+    assert line.endswith("\t\t")
+
+
+def test_cli_accessions_without_record_is_a_usage_error(runner, env, tmp_path):
+    """Before any submit there is nothing to list."""
+    sheet = make_sheet(tmp_path, ["s1"])
+    result = run(runner, "accessions", sheet)
+    assert result.exit_code == 2
+    assert "No record of submissions" in result.stderr
+    assert not (tmp_path / "reads_with_accessions.tsv").exists()
+
+
+def test_cli_no_accessions_hint_while_rows_are_unfinished(
+    runner, env, tmp_path
+):
+    """The table is suggested only when every row is submitted."""
+    env.set_scenarios({"bad": "validation_error"})
+    sheet = make_sheet(tmp_path, ["good", "bad"])
+    out = tmp_path / "out"
+    failed = run(runner, "submit", sheet, "--test", "-o", out)
+    assert failed.exit_code == 1
+    assert "bulk-webincli accessions" not in failed.stdout
+    assert "bulk-webincli accessions" not in (out / "report.md").read_text()
+    valid = run(
+        runner, "validate", make_sheet(tmp_path / "v", ["a"]), "--test"
+    )
+    assert valid.exit_code == 0
+    assert "bulk-webincli accessions" not in valid.stdout
 
 
 def test_cli_mixed_outcomes(runner, env, tmp_path):

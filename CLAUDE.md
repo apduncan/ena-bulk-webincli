@@ -107,6 +107,10 @@ Modules under `src/ena_bulk_webincli/`; tests mirror them under `tests/`.
   (read sheets), `task.py` (`Task`, `TaskResult`, `Status`), `engine.py`
   (thread pool, retries, cancellation), `ledger.py` (read/merge/write
   `results.tsv`, `is_done`, `supersedes`), `report.py` (`report.md`).
+- `reads/workflow.py` also has `write_accession_table` (the `accessions`
+  command): the sheet again with experiment and run accessions from the
+  ledger's `SUBMITTED` lines for one service; read-only on sheet and
+  ledger.
 - `reads/`: `model.py` (`ReadRow`, column mapping, `known_columns()`),
   `manifest.py` (manifest text, `safe_name`), `preflight.py` (whole-sheet
   and file checks), `workflow.py` (`lock_output`, `prepare`, `plan_run`,

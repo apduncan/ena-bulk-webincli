@@ -14,6 +14,7 @@ from the sheet are always rendered as plain text, never as rich markup.
 
 import getpass
 import re
+import shlex
 import sys
 from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
@@ -54,6 +55,7 @@ from ena_bulk_webincli.core.report import (
 )
 from ena_bulk_webincli.core.task import Status, TaskResult
 from ena_bulk_webincli.reads.workflow import (
+    AccessionTable,
     Prepared,
     RunOutcome,
     RunPlan,
@@ -87,6 +89,8 @@ MAX_ERRORS: int = 3
 """Most messages shown per failed row in the console."""
 
 _STATUS_WIDTH = max(len(status.value) for status in Status)
+_MISSING_SHOWN: int = 10
+"""Rows without accessions named by :meth:`Ui.accession_report`."""
 _CONTROL = re.compile(r"[\x00-\x1f\x7f-\x9f]")
 _CONTROL_NOT_NEWLINE = re.compile(r"[\x00-\x09\x0b-\x1f\x7f-\x9f]")
 
@@ -519,6 +523,38 @@ class Ui:
                 soft_wrap=True,
             )
 
+    def accession_report(self, table: AccessionTable) -> None:
+        """Say what the accession table holds and where it is.
+
+        Args:
+            table: The table just written.
+        """
+        done = table.total - len(table.missing)
+        service = _service(table.environment)
+        style = "bold yellow" if table.missing else "bold green"
+        self.out.print(
+            Text(
+                f"{done} of {table.total} rows have {service} accessions.",
+                style,
+            )
+        )
+        if table.missing:
+            shown = table.missing[:_MISSING_SHOWN]
+            names = ", ".join(
+                f"row {row} ({clean(name)})" for row, name in shown
+            )
+            more = len(table.missing) - len(shown)
+            if more:
+                names += f" and {more} more"
+            self.out.print(
+                _plain(
+                    f"No submission to {service} is recorded for: {names}. "
+                    "Their accession cells are empty."
+                ),
+                soft_wrap=True,
+            )
+        self.out.print(_plain(f"Table: {table.path}"), soft_wrap=True)
+
     # -- validate / submit ---------------------------------------------
 
     def header(self, setup: RunSetup) -> None:
@@ -681,6 +717,9 @@ class Ui:
         hint = _hint(outcome)
         if hint:
             self.out.print(Text(hint, style="bold"), soft_wrap=True)
+        table_hint = _accessions_hint(outcome)
+        if table_hint:
+            self.out.print(_plain(table_hint), soft_wrap=True)
 
     def _failures(self, results: Sequence[TaskResult]) -> None:
         """List failed and cancelled rows with their first errors.
@@ -959,6 +998,34 @@ def _hint(outcome: RunOutcome) -> str | None:
             "rows already done are skipped."
         )
     return " ".join(parts) or None
+
+
+def _accessions_hint(outcome: RunOutcome) -> str | None:
+    """Suggest the accession table once a submit run is complete.
+
+    Args:
+        outcome: What the run did.
+
+    Returns:
+        The suggestion, or None unless this was a finished ``submit``
+        whose rows are all submitted or skipped.
+    """
+    info = outcome.info
+    done = {Status.SUBMITTED, Status.SKIPPED}
+    if (
+        info.command != Mode.SUBMIT.value
+        or info.interrupted
+        or not outcome.results
+        or any(result.status not in done for result in outcome.results)
+    ):
+        return None
+    test = " --test" if info.environment is Environment.TEST else ""
+    return (
+        "Every row is submitted. For a copy of the sheet with the "
+        f"accessions added, run: bulk-webincli accessions{test} "
+        f"{shlex.quote(str(info.sheet))} (add the same --out if you "
+        "gave one)."
+    )
 
 
 def _megabytes(size: int) -> str:
