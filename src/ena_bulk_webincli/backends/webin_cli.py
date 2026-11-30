@@ -40,12 +40,13 @@ import urllib.parse
 import urllib.request
 import xml.etree.ElementTree as ET
 from collections import deque
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
 from typing import IO, Any
 
+from ena_bulk_webincli.backends.ena_portal import ArchivedRun, PortalError
 from ena_bulk_webincli.config import (
     PASSWORD_ENV,
     Credentials,
@@ -138,6 +139,17 @@ _SAMPLE_MISSING_RE = re.compile(
 that there is one, so an unknown ``SAMPLE`` ends as an internal error
 (exit code 1) with this NullPointerException text.
 """
+_EXISTS_RE = re.compile(
+    r"already exists in the submission account with accession:\s*"
+    r"\W?([A-Z]{3}\d+)"
+)
+"""ENA's refusal of an object whose alias is taken, with its accession."""
+_EXPERIMENT_RE = re.compile(r"[EDS]RX\d+")
+_STOCK_PHRASE: str = "The submission has failed because of a system error."
+"""Sentence Webin-CLI adds to every refusal by ENA, whatever the cause."""
+_DATA_FIELDS: frozenset[str] = frozenset({"FASTQ", "BAM", "CRAM"})
+"""Manifest fields naming data files."""
+_MD5_CHUNK: int = 4 * 1024 * 1024
 _EXIT_MEANINGS = {
     1: "Webin-CLI internal error (exit code 1); usually temporary, "
     "worth retrying",
@@ -575,6 +587,11 @@ class WebinCliSettings:
             output-folder lock, so the lock stays held while an
             orphaned JVM is still running. All other descriptors are
             closed in the child as usual.
+        lookup_runs: Function giving the public runs ENA holds for an
+            experiment accession (see
+            :func:`ena_bulk_webincli.backends.ena_portal.experiment_runs`),
+            used to compare a row with an experiment ENA says already
+            exists. None means never ask ENA, and such a row fails.
     """
 
     jar: Path
@@ -586,6 +603,7 @@ class WebinCliSettings:
     ascp: bool = False
     timeout: float | None = None
     pass_fds: tuple[int, ...] = ()
+    lookup_runs: Callable[[str], Sequence[ArchivedRun]] | None = None
 
 
 def build_argv(
@@ -809,6 +827,29 @@ def _dedupe_and_cap(messages: Iterable[str], dropped: int = 0) -> list[str]:
     if not extra:
         return unique
     return [*unique[:_MAX_ERRORS], f"... and {extra} more (see the log)"]
+
+
+class _NoMatchError(Exception):
+    """Why a row could not be shown to be in ENA already."""
+
+
+def _describe_runs(runs: Sequence[ArchivedRun]) -> str:
+    """List the files ENA holds for some runs.
+
+    Args:
+        runs: The runs.
+
+    Returns:
+        E.g. ``"run ERR1 has a.fq.gz (MD5 ...), b.fq.gz (MD5 ...)"``.
+    """
+    return "; ".join(
+        f"run {run.run} has "
+        + (
+            ", ".join(f"{f.name} (MD5 {f.md5})" for f in run.files)
+            or "no submitted files"
+        )
+        for run in runs
+    )
 
 
 def _exit_meaning(code: int) -> str:
@@ -1205,6 +1246,171 @@ class WebinCliTask:
             f"({_PORTALS[self.settings.environment]}) before submitting "
             "this row again."
         )
+
+    def _already_exists(
+        self, accession: str, errors: list[str], notes: list[str], start: float
+    ) -> TaskResult:
+        """Decide a submit that ENA refused because the object exists.
+
+        The alias of this row's experiment is taken in the account, so
+        nothing was added. If the existing experiment is public on the
+        PRODUCTION service and has a run with exactly this row's files
+        (same MD5 checksums), study and sample, the row is in ENA
+        already and is reported as ``SUBMITTED`` with those accessions
+        and a warning. Anything else is ``FAILED``, never retried: the
+        same submission is refused again.
+
+        Args:
+            accession: The accession ENA named.
+            errors: Messages of the refused attempt.
+            notes: Notes gathered so far.
+            start: ``time.monotonic()`` at the start of the run.
+
+        Returns:
+            The result.
+        """
+        errors = _dedupe_and_cap(
+            error.replace(_STOCK_PHRASE, "").strip() for error in errors
+        )
+        try:
+            found = self._matching_run(accession)
+        except _NoMatchError as exc:
+            message = (
+                f"Nothing was submitted: ENA already has {accession} under "
+                f"this row's name in this Webin account. {exc} Look at "
+                f"{accession} in the Webin portal "
+                f"({_PORTALS[self.settings.environment]}); to submit this "
+                "row as a new experiment, give it another experiment_name."
+            )
+            return self._result(
+                Status.FAILED, start, errors=[message, *errors], notes=notes
+            )
+        run, renamed = found
+        files = "1 file" if len(run.files) == 1 else f"{len(run.files)} files"
+        message = (
+            "NOT SUBMITTED BY THIS RUN: ENA refused this row because "
+            f"experiment {accession} already exists under its name in this "
+            f"Webin account. ENA's public record of it has run {run.run} "
+            f"with the same {files} (identical MD5 checksums), study and "
+            "sample, so the row is recorded as SUBMITTED with those "
+            "earlier accessions. Nothing was added to ENA, and its other "
+            "details (library, instrument, description) were not compared."
+        )
+        if renamed:
+            message += " File names in ENA differ: " + "; ".join(renamed) + "."
+        return self._result(
+            Status.SUBMITTED,
+            start,
+            accessions={"experiment": accession, "run": run.run},
+            notes=[*notes, message],
+            warnings=[message],
+        )
+
+    def _matching_run(self, accession: str) -> tuple[ArchivedRun, list[str]]:
+        """Find the run in ENA that holds exactly this row's files.
+
+        Args:
+            accession: Accession of the object ENA says exists.
+
+        Returns:
+            The run, and ``"<ENA name> (here <local name>)"`` for each
+            file whose name differs.
+
+        Raises:
+            _NoMatchError: With the reason, if the row cannot be shown to
+                be in ENA already.
+        """
+        lookup = self.settings.lookup_runs
+        if not _EXPERIMENT_RE.fullmatch(accession):
+            raise _NoMatchError(
+                "It is not an experiment, so it was not compared."
+            )
+        if self.settings.environment is not Environment.PRODUCTION:
+            raise _NoMatchError(
+                "Records on the TEST service cannot be compared with this "
+                "row's files."
+            )
+        if lookup is None:
+            raise _NoMatchError("It was not compared with this row's files.")
+        try:
+            local = self._local_md5s()
+        except OSError as exc:
+            raise _NoMatchError(
+                "It was not compared because a data file of this row could "
+                f"not be read: {exc.strerror or exc}."
+            ) from exc
+        if local is None:
+            raise _NoMatchError(
+                "It was not compared: the run was interrupted."
+            )
+        try:
+            runs = list(lookup(accession))
+        except PortalError as exc:
+            raise _NoMatchError(
+                f"It could not be compared with this row's files: {exc}"
+            ) from exc
+        if not runs:
+            raise _NoMatchError(
+                "ENA's public records list no run for it (it may not be "
+                "public yet, or has no run), so it could not be compared "
+                "with this row's files."
+            )
+        wanted = sorted(md5 for _, md5 in local)
+        same = [
+            run for run in runs if sorted(f.md5 for f in run.files) == wanted
+        ]
+        if not same:
+            raise _NoMatchError(
+                "Its files in ENA are DIFFERENT from this row's: "
+                + _describe_runs(runs)
+                + "; this row has "
+                + ", ".join(f"{name} (MD5 {md5})" for name, md5 in local)
+                + "."
+            )
+        run = same[0]
+        for name, held in (("STUDY", run.studies), ("SAMPLE", run.samples)):
+            value = self._manifest_value(name)
+            if value is None or value not in held:
+                raise _NoMatchError(
+                    f"Run {run.run} in ENA has the same files but a "
+                    f"different {name.lower()} "
+                    f"({', '.join(sorted(held)) or 'none'}; this row has "
+                    f"{value or 'none'})."
+                )
+        names = {md5: name for name, md5 in local}
+        renamed = [
+            f"{file.name} (here {names[file.md5]})"
+            for file in run.files
+            if names[file.md5] != file.name
+        ]
+        return run, renamed
+
+    def _local_md5s(self) -> list[tuple[str, str]] | None:
+        """Compute the MD5 checksum of each data file in the manifest.
+
+        Returns:
+            ``(file name, MD5)`` per data file, in manifest order, or
+            None if the task was cancelled meanwhile.
+
+        Raises:
+            OSError: If the manifest or a data file cannot be read.
+        """
+        text = self.manifest.read_text(encoding="utf-8", errors="replace")
+        result = []
+        for line in text.splitlines():
+            key, _, value = line.partition("\t")
+            if key.strip().upper() not in _DATA_FIELDS or not value.strip():
+                continue
+            path = self.input_dir / value.strip()
+            # MD5 is what ENA records; it is not used for security here.
+            digest = hashlib.md5(usedforsecurity=False)
+            with path.open("rb") as handle:
+                while chunk := handle.read(_MD5_CHUNK):
+                    if self._cancel.is_set():
+                        return None
+                    digest.update(chunk)
+            result.append((path.name, digest.hexdigest()))
+        return result
 
     def _manifest_value(self, field: str) -> str | None:
         """Read one field back from this task's manifest.
@@ -1859,6 +2065,9 @@ class WebinCliTask:
             tail = [_clean(x) for x in capture.tail]
             errors = [_exit_meaning(code), *tail[-_TAIL_LINES:]]
         retryable = code not in (2, 3)
+        exists = next(filter(None, map(_EXISTS_RE.search, errors)), None)
+        if exists is not None and self.mode is Mode.SUBMIT:
+            return self._already_exists(exists.group(1), errors, notes, start)
         if any(_SAMPLE_MISSING_RE.search(error) for error in errors):
             # The same lookup fails the same way again.
             errors = [self._sample_missing(), *errors]

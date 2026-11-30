@@ -155,6 +155,28 @@ receipt it is `FAILED`. A submit stopped with no receipt, or one that
 ended without a receipt or accession, is reported as "Submission state
 unknown" under *Needs your attention* and makes the exit code non-zero.
 
+### Rows that are already in ENA
+
+ENA refuses a submit when an experiment of the same name already exists in
+the account ("The object being added already exists in the submission
+account with accession ..."). Nothing is added. For `submit --production`
+the tool then asks ENA's public Portal API (no login is sent) for the runs
+of that experiment and compares them with the row:
+
+- If a run has exactly the row's data files (same MD5 checksums, whatever
+  their names) and the row's study and sample, the row is `SUBMITTED` with
+  that experiment and run accession. It is flagged "NOT SUBMITTED BY THIS
+  RUN" on its line during the run, counted and listed under *Needs your
+  attention* at the end, and marked the same way in `report.md` and in the
+  `notes` column of `results.tsv`. Other details (library, instrument,
+  description) are not compared.
+- Otherwise the row is `FAILED` and not retried, and the message says what
+  differs: the files and checksums on both sides, the study or sample, or
+  that nothing could be compared (no public run yet, ENA unreachable). On
+  the TEST service nothing is compared.
+
+Computing the checksums reads the row's data files in full.
+
 ## results.tsv
 
 Tab-separated, one line per row per service, kept across runs. Columns:

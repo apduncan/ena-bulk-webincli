@@ -275,6 +275,14 @@ accessions from the earlier receipt and reports the row `SUBMITTED`, with
 a note that they were recovered rather than issued now. If no receipt is
 found the row is `FAILED`: look in `history/` and the Webin portal.
 
+**"NOT SUBMITTED BY THIS RUN".** ENA refused the row because an experiment
+of that name already exists in your account. On PRODUCTION the tool then
+compares the row with ENA's public record of that experiment: if a run
+there has exactly the same files (MD5 checksums), study and sample, the
+row is recorded as `SUBMITTED` with those earlier accessions and flagged
+with this warning; if not, it is `FAILED` and the message says what
+differs. See [the reference](docs/reference.md#rows-that-are-already-in-ena).
+
 **The run refuses to start** (exit code 2) and says why, for example: the
 folder is in use by another run or by Webin-CLI processes left over from a
 killed run (find them with `pgrep -af webin-cli`); the record belongs to a

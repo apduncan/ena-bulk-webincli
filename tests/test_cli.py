@@ -17,6 +17,7 @@ from typer.testing import CliRunner
 
 from ena_bulk_webincli import __version__, cli, console
 from ena_bulk_webincli.backends import webin_cli
+from ena_bulk_webincli.backends.ena_portal import ArchivedFile, ArchivedRun
 from ena_bulk_webincli.config import Environment
 from ena_bulk_webincli.core.ledger import read_ledger
 from ena_bulk_webincli.core.task import Status
@@ -241,6 +242,113 @@ def test_cli_submit_production_banner(runner, env, tmp_path):
     assert result.exit_code == 0, result.output
     assert "SUBMITTING TO THE ENA PRODUCTION SERVICE" in result.stderr
     assert not any("-test" in c["argv"] for c in runs(env))
+
+
+EXISTS_MESSAGE = (
+    'In experiment, alias: "webin-reads-old". The object being added '
+    'already exists in the submission account with accession: "ERX7". '
+    "The submission has failed because of a system error."
+)
+
+
+def existing_run(directory, name, **changes):
+    """The public run ENA would list for a row made by ``make_sheet``."""
+    files = tuple(
+        ArchivedFile(
+            f"{name}_{n}.fastq.gz",
+            hashlib.md5(
+                (directory / f"{name}_{n}.fastq.gz").read_bytes()
+            ).hexdigest(),
+        )
+        for n in (1, 2)
+    )
+    values = {
+        "run": "ERR9",
+        "experiment": "ERX7",
+        "studies": frozenset({"PRJEB00000"}),
+        "samples": frozenset({"ERS0000000"}),
+        "files": files,
+        **changes,
+    }
+    return ArchivedRun(**values)
+
+
+def test_cli_submit_row_already_in_ena_is_flagged_everywhere(
+    runner, env, tmp_path, monkeypatch
+):
+    """An identical existing run is SUBMITTED and flagged four times."""
+    env.set_scenarios(
+        {"old": {"outcome": "system_error", "message": EXISTS_MESSAGE}}
+    )
+    sheet = make_sheet(tmp_path, ["new", "old"])
+    asked = []
+
+    def lookup(accession):
+        asked.append(accession)
+        return [existing_run(tmp_path, "old")]
+
+    monkeypatch.setattr(cli, "experiment_runs", lookup)
+    out = tmp_path / "out"
+    result = run(runner, "submit", sheet, "--production", "--out", out)
+    assert result.exit_code == 0, result.output
+    assert asked == ["ERX7"]
+    record = ledger_record(out, "old", Environment.PRODUCTION)
+    assert record.status is Status.SUBMITTED
+    assert record.accessions == {"experiment": "ERX7", "run": "ERR9"}
+    assert record.attempts == 1
+    assert "NOT SUBMITTED BY THIS RUN" in " ".join(record.notes)
+    # During the run, in the summary count, and in the attention panel.
+    assert "Attention: NOT SUBMITTED BY THIS RUN" in result.stderr
+    assert "1 submitted row was NOT sent by this run" in result.stdout
+    assert "Needs your attention (1)" in result.stdout
+    report = (out / "report.md").read_text()
+    assert "(sheet row 3).** NOT SUBMITTED BY THIS RUN" in report
+    assert "**1 submitted row was NOT sent by this run" in report
+    # The next run skips it instead of uploading again.
+    before = len(runs(env))
+    again = run(runner, "submit", sheet, "--production", "--out", out)
+    assert again.exit_code == 0, again.output
+    assert len(runs(env)) == before
+    assert asked == ["ERX7"]
+
+
+def test_cli_submit_row_with_other_files_in_ena_fails(
+    runner, env, tmp_path, monkeypatch
+):
+    """Different files in ENA leave the row failed, without a retry."""
+    env.set_scenarios(
+        {"old": {"outcome": "system_error", "message": EXISTS_MESSAGE}}
+    )
+    sheet = make_sheet(tmp_path, ["old"])
+    other = existing_run(tmp_path, "old", files=(ArchivedFile("x", "f" * 32),))
+    monkeypatch.setattr(cli, "experiment_runs", lambda accession: [other])
+    out = tmp_path / "out"
+    result = run(runner, "submit", sheet, "--production", "--out", out)
+    assert result.exit_code == 1, result.output
+    record = ledger_record(out, "old", Environment.PRODUCTION)
+    assert record.status is Status.FAILED
+    assert record.attempts == 1
+    assert "DIFFERENT" in record.errors[0]
+    assert "NOT sent by this run" not in result.stdout
+
+
+def test_cli_submit_test_service_never_asks_ena(
+    runner, env, tmp_path, monkeypatch
+):
+    """On the TEST service an existing experiment is never looked up."""
+    env.set_scenarios(
+        {"old": {"outcome": "system_error", "message": EXISTS_MESSAGE}}
+    )
+    sheet = make_sheet(tmp_path, ["old"])
+
+    def lookup(accession):
+        raise AssertionError("ENA must not be asked")
+
+    monkeypatch.setattr(cli, "experiment_runs", lookup)
+    out = tmp_path / "out"
+    result = run(runner, "submit", sheet, "--test", "--out", out)
+    assert result.exit_code == 1, result.output
+    assert ledger_record(out, "old").status is Status.FAILED
 
 
 def test_cli_mixed_outcomes(runner, env, tmp_path):

@@ -25,6 +25,7 @@ from typing import Annotated
 import typer
 
 from ena_bulk_webincli import __version__
+from ena_bulk_webincli.backends.ena_portal import experiment_runs
 from ena_bulk_webincli.backends.webin_cli import (
     WEBIN_CLI_VERSION,
     WebinCliError,
@@ -638,6 +639,7 @@ def _backend(
         center_name=options.center_name,
         ascp=options.ascp,
         pass_fds=pass_fds,
+        lookup_runs=experiment_runs,
     )
     return settings, jar_version(jar, JAVA)
 

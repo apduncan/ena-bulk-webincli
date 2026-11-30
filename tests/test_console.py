@@ -152,6 +152,24 @@ def test_summary_lists_counts_failures_and_paths(ui):
     assert "run the same command again" in out
 
 
+def test_summary_flags_submitted_rows_not_sent_by_this_run(ui):
+    """Rows found already in ENA are counted and listed at the end."""
+    results = [
+        result("fresh", Status.SUBMITTED, row=2),
+        result(
+            "old",
+            Status.SUBMITTED,
+            row=3,
+            warnings=["NOT SUBMITTED BY THIS RUN: already in ENA."],
+        ),
+    ]
+    ui.summary(outcome(results, command="submit"), stopped_by=None)
+    text = text_of(ui.out)
+    assert "1 submitted row was NOT sent by this run" in text
+    assert "Needs your attention (1)" in text
+    assert "NOT SUBMITTED BY THIS RUN: already in ENA." in text
+
+
 def test_summary_all_ok_has_no_failure_panel(ui):
     """A clean run shows no failures panel and no hint."""
     ui.summary(outcome([result(row=2, duration=0.0)], command="submit"), None)

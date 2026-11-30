@@ -18,6 +18,11 @@ from pathlib import Path
 import pytest
 
 from ena_bulk_webincli.backends import webin_cli
+from ena_bulk_webincli.backends.ena_portal import (
+    ArchivedFile,
+    ArchivedRun,
+    PortalError,
+)
 from ena_bulk_webincli.backends.webin_cli import (
     JAR_ENV,
     MIN_JAVA,
@@ -1285,6 +1290,294 @@ def test_manifest_value(fake_webin, webin_settings, tmp_path):
     assert task._manifest_value("NO_SUCH_FIELD") is None
     task.manifest.unlink()
     assert task._manifest_value("NAME") is None
+
+
+EXISTS = (
+    'In experiment, alias: "webin-reads-s1". The object being added '
+    'already exists in the submission account with accession: "ERX7". '
+    "The submission has failed because of a system error."
+)
+DATA = b"@r1\nACGT\n+\nIIII\n"
+DATA_MD5 = hashlib.md5(DATA).hexdigest()
+
+
+def archived(md5=DATA_MD5, name="s1_1.fastq.gz", **changes):
+    """A public run as ENA would list it for the fake manifest."""
+    values = {
+        "run": "ERR9",
+        "experiment": "ERX7",
+        "studies": frozenset({"PRJEB00000", "ERP0"}),
+        "samples": frozenset({"SAMEA0", "ERS0000000"}),
+        "files": (ArchivedFile(name, md5),),
+        **changes,
+    }
+    return ArchivedRun(**values)
+
+
+def exists_task(fake_webin, settings, tmp_path, runs, *, mode=Mode.SUBMIT):
+    """A submit that ENA refuses because the experiment exists.
+
+    Returns:
+        The task and the list of accessions looked up.
+    """
+    fake_webin.set_scenarios(
+        {"s1": {"outcome": "system_error", "message": EXISTS}}
+    )
+    asked = []
+
+    def lookup(accession):
+        asked.append(accession)
+        if isinstance(runs, Exception):
+            raise runs
+        return runs
+
+    settings = dataclasses.replace(
+        settings, environment=Environment.PRODUCTION, lookup_runs=lookup
+    )
+    task = make_task(fake_webin, settings, tmp_path, "s1", mode)
+    (tmp_path / "data").mkdir(exist_ok=True)
+    (tmp_path / "data" / "s1_1.fastq.gz").write_bytes(DATA)
+    return task, asked
+
+
+def test_task_existing_experiment_with_same_files_is_submitted(
+    fake_webin, webin_settings, tmp_path
+):
+    """Identical files, study and sample in ENA count as submitted."""
+    task, asked = exists_task(
+        fake_webin, webin_settings, tmp_path, [archived()]
+    )
+    result = task.run()
+    assert asked == ["ERX7"]
+    assert result.status is Status.SUBMITTED
+    assert result.accessions == {"experiment": "ERX7", "run": "ERR9"}
+    assert result.errors == []
+    (warning,) = result.warnings
+    assert warning.startswith("NOT SUBMITTED BY THIS RUN")
+    assert "ERX7" in warning and "ERR9" in warning
+    assert "identical MD5 checksums" in warning
+    assert "File names in ENA differ" not in warning
+    assert warning in result.notes
+    assert_no_password(result, fake_webin.password)
+
+
+def test_task_existing_experiment_picks_the_matching_run(
+    fake_webin, webin_settings, tmp_path
+):
+    """Among several runs the one with this row's files is recorded."""
+    runs = [archived("f" * 32, run="ERR8"), archived(run="ERR10")]
+    task, _ = exists_task(fake_webin, webin_settings, tmp_path, runs)
+    result = task.run()
+    assert result.status is Status.SUBMITTED
+    assert result.accessions["run"] == "ERR10"
+
+
+def test_task_existing_experiment_reports_renamed_files(
+    fake_webin, webin_settings, tmp_path
+):
+    """Same content under another name still matches, and is said."""
+    runs = [archived(name="old_name.fastq.gz")]
+    task, _ = exists_task(fake_webin, webin_settings, tmp_path, runs)
+    result = task.run()
+    assert result.status is Status.SUBMITTED
+    assert (
+        "File names in ENA differ: old_name.fastq.gz (here s1_1.fastq.gz)."
+        in result.warnings[0]
+    )
+
+
+def no_match(result, accession="ERX7"):
+    """Check a refused row that was not shown to be in ENA already."""
+    assert result.status is Status.FAILED
+    assert result.retryable is False
+    assert result.accessions == {}
+    assert result.warnings == []
+    assert result.errors[0].startswith(
+        f"Nothing was submitted: ENA already has {accession}"
+    )
+    assert "system error" not in " ".join(result.errors)
+    assert "already exists in the submission account" in result.errors[1]
+    return result.errors[0]
+
+
+def test_task_existing_experiment_with_other_files_fails(
+    fake_webin, webin_settings, tmp_path
+):
+    """Different checksums are reported with both sides' files."""
+    runs = [archived("f" * 32, name="x.fq.gz")]
+    task, _ = exists_task(fake_webin, webin_settings, tmp_path, runs)
+    message = no_match(task.run())
+    assert "DIFFERENT" in message
+    assert f"run ERR9 has x.fq.gz (MD5 {'f' * 32})" in message
+    assert f"this row has s1_1.fastq.gz (MD5 {DATA_MD5})" in message
+
+
+@pytest.mark.parametrize(
+    ("files", "why"),
+    [
+        ((), "no submitted files"),
+        (
+            (
+                ArchivedFile("s1_1.fastq.gz", DATA_MD5),
+                ArchivedFile("s1_2.fastq.gz", "e" * 32),
+            ),
+            "s1_2.fastq.gz",
+        ),
+        (
+            (
+                ArchivedFile("s1_1.fastq.gz", DATA_MD5),
+                ArchivedFile("copy.fastq.gz", DATA_MD5),
+            ),
+            "copy.fastq.gz",
+        ),
+    ],
+    ids=["none", "extra", "duplicate"],
+)
+def test_task_existing_experiment_needs_exactly_the_same_files(
+    fake_webin, webin_settings, tmp_path, files, why
+):
+    """A run with fewer, more or repeated files is not a match."""
+    runs = [archived(files=files)]
+    task, _ = exists_task(fake_webin, webin_settings, tmp_path, runs)
+    message = no_match(task.run())
+    assert "DIFFERENT" in message and why in message
+
+
+@pytest.mark.parametrize(
+    ("change", "why"),
+    [
+        ({"studies": frozenset({"PRJEB5"})}, "different study (PRJEB5;"),
+        ({"samples": frozenset({"ERS5"})}, "different sample (ERS5;"),
+        ({"samples": frozenset()}, "different sample (none;"),
+    ],
+    ids=["study", "sample", "no-sample"],
+)
+def test_task_existing_experiment_with_other_study_or_sample_fails(
+    fake_webin, webin_settings, tmp_path, change, why
+):
+    """Same files under another study or sample are not a match."""
+    task, _ = exists_task(
+        fake_webin, webin_settings, tmp_path, [archived(**change)]
+    )
+    assert why in no_match(task.run())
+
+
+def test_task_existing_experiment_without_public_run_fails(
+    fake_webin, webin_settings, tmp_path
+):
+    """Nothing public to compare with leaves the row failed."""
+    task, _ = exists_task(fake_webin, webin_settings, tmp_path, [])
+    assert "list no run" in no_match(task.run())
+
+
+def test_task_existing_experiment_lookup_error_fails(
+    fake_webin, webin_settings, tmp_path
+):
+    """A lookup that fails leaves the row failed, with the reason."""
+    task, _ = exists_task(
+        fake_webin, webin_settings, tmp_path, PortalError("ENA is away.")
+    )
+    assert "could not be compared" in (message := no_match(task.run()))
+    assert "ENA is away." in message
+
+
+def test_task_existing_experiment_unreadable_file_fails(
+    fake_webin, webin_settings, tmp_path
+):
+    """A data file that cannot be read means no comparison, no lookup."""
+    task, asked = exists_task(
+        fake_webin, webin_settings, tmp_path, [archived()]
+    )
+    (tmp_path / "data" / "s1_1.fastq.gz").unlink()
+    assert "could not be read" in no_match(task.run())
+    assert asked == []
+
+
+def test_task_existing_experiment_on_test_service_is_not_looked_up(
+    fake_webin, webin_settings, tmp_path
+):
+    """A TEST submission is never confirmed from production records."""
+    task, asked = exists_task(
+        fake_webin, webin_settings, tmp_path, [archived()]
+    )
+    task.settings = dataclasses.replace(
+        task.settings, environment=Environment.TEST
+    )
+    message = no_match(task.run())
+    assert "TEST service cannot be compared" in message
+    assert "wwwdev" in message
+    assert asked == []
+
+
+def test_task_existing_experiment_without_lookup_fails(
+    fake_webin, webin_settings, tmp_path
+):
+    """Without a lookup function nothing is asked and the row fails."""
+    task, _ = exists_task(fake_webin, webin_settings, tmp_path, [archived()])
+    task.settings = dataclasses.replace(task.settings, lookup_runs=None)
+    assert "was not compared" in no_match(task.run())
+
+
+def test_task_existing_object_that_is_not_an_experiment_fails(
+    fake_webin, webin_settings, tmp_path
+):
+    """Only experiments are compared."""
+    task, asked = exists_task(
+        fake_webin, webin_settings, tmp_path, [archived()]
+    )
+    fake_webin.set_scenarios(
+        {
+            "s1": {
+                "outcome": "system_error",
+                "message": EXISTS.replace("ERX7", "ERR7"),
+            }
+        }
+    )
+    assert "not an experiment" in no_match(task.run(), "ERR7")
+    assert asked == []
+
+
+def test_task_existing_experiment_cancelled_while_hashing_fails(
+    fake_webin, webin_settings, tmp_path
+):
+    """A cancel during the comparison does not record a submission."""
+    task, asked = exists_task(
+        fake_webin, webin_settings, tmp_path, [archived()]
+    )
+    task._cancel.set()
+    assert task._local_md5s() is None
+    assert asked == []
+
+
+def test_task_existing_message_in_validate_is_left_alone(
+    fake_webin, webin_settings, tmp_path
+):
+    """Only a submit is ever turned into SUBMITTED."""
+    task, asked = exists_task(
+        fake_webin, webin_settings, tmp_path, [archived()], mode=Mode.VALIDATE
+    )
+    result = task.run()
+    assert result.status is Status.FAILED
+    assert result.accessions == {}
+    assert asked == []
+
+
+def test_local_md5s_lists_every_data_file(
+    fake_webin, webin_settings, tmp_path
+):
+    """Each FASTQ, BAM or CRAM line is hashed, in manifest order."""
+    task = make_task(fake_webin, webin_settings, tmp_path, "s1")
+    task.manifest.write_text(
+        "NAME\ts1\nFASTQ\tb.fq\nfastq\tsub/a.fq\nSAMPLE\tS\n"
+    )
+    data = tmp_path / "data"
+    (data / "sub").mkdir(parents=True)
+    (data / "b.fq").write_bytes(b"bb")
+    (data / "sub" / "a.fq").write_bytes(b"")
+    assert task._local_md5s() == [
+        ("b.fq", hashlib.md5(b"bb").hexdigest()),
+        ("a.fq", hashlib.md5(b"").hexdigest()),
+    ]
 
 
 def test_task_user_error(fake_webin, webin_settings, tmp_path):

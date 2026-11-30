@@ -47,7 +47,11 @@ from ena_bulk_webincli.config import (
     Environment,
     Mode,
 )
-from ena_bulk_webincli.core.report import format_duration
+from ena_bulk_webincli.core.report import (
+    format_duration,
+    not_sent_now,
+    not_sent_sentence,
+)
 from ena_bulk_webincli.core.task import Status, TaskResult
 from ena_bulk_webincli.reads.workflow import (
     Prepared,
@@ -663,6 +667,12 @@ class Ui:
                 )
         counts.add_row(Text("Total", style="bold"), str(summary.total))
         self.out.print(counts)
+        not_sent = not_sent_now(outcome.results)
+        if not_sent:
+            self.out.print(
+                Text(not_sent_sentence(not_sent), style="bold yellow"),
+                soft_wrap=True,
+            )
         self.out.print(Text(_timing(outcome)))
         self._failures(outcome.results)
         self._attention(outcome.results)

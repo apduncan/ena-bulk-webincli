@@ -139,6 +139,7 @@ def render_report(info: RunInfo, results: Sequence[TaskResult]) -> str:
         *_attention(results),
         _details(info, summary),
         _counts(summary),
+        *_not_sent(results),
     ]
     for object_type in _object_types(results):
         group = [r for r in results if r.object_type == object_type]
@@ -288,6 +289,59 @@ def _counts(summary: Summary) -> str:
     ]
     rows.append(["**Total**", f"**{summary.total}**"])
     return "## Summary\n\n" + _table(["Outcome", "Rows"], rows)
+
+
+def not_sent_now(results: Sequence[TaskResult]) -> int:
+    """Count submitted rows that this run did not itself send.
+
+    A ``SUBMITTED`` result carrying a warning was found to be in the
+    archive already (its accessions come from an earlier submission),
+    which the user must not mistake for a fresh submission.
+
+    Args:
+        results: All results of the run.
+
+    Returns:
+        The number of such rows.
+    """
+    return sum(
+        1
+        for result in results
+        if result.status is Status.SUBMITTED and result.warnings
+    )
+
+
+def not_sent_sentence(count: int) -> str:
+    """Say how many submitted rows were not sent by this run.
+
+    Args:
+        count: The number, at least 1.
+
+    Returns:
+        One sentence.
+    """
+    rows = (
+        "1 submitted row was" if count == 1 else f"{count} submitted rows were"
+    )
+    return (
+        f"{rows} NOT sent by this run: found to be in the archive "
+        "already, and recorded with the earlier accessions."
+    )
+
+
+def _not_sent(results: Sequence[TaskResult]) -> list[str]:
+    """Make the notice about submitted rows not sent by this run.
+
+    Args:
+        results: All results of the run.
+
+    Returns:
+        One Markdown paragraph, or nothing.
+    """
+    count = not_sent_now(results)
+    if not count:
+        return []
+    return [f"**{not_sent_sentence(count)}** See the attention notes above."]
 
 
 def _sections(results: list[TaskResult]) -> list[str]:

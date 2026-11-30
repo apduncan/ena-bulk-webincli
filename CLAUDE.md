@@ -26,7 +26,11 @@ The tool submits data to a public archive with the user's password.
   with `success="true"` (or accessions, even if Webin-CLI was then stopped
   or failed), Webin-CLI's accession / "completed successfully" lines, or,
   on "Nothing to submit", an earlier receipt for the same service, account
-  and alias recovered from `previous-attempts/` (reported with a warning).
+  and alias recovered from `previous-attempts/` (reported with a warning),
+  or, when ENA refuses a PRODUCTION submit because the experiment "already
+  exists", a public run of that experiment with exactly the row's files
+  (MD5), study and sample (`backends/ena_portal.py`; reported with a "NOT
+  SUBMITTED BY THIS RUN" warning; never for TEST).
   Exit code 0 alone is not enough; anything ambiguous is `FAILED` or
   `CANCELLED` with a "Submission state unknown" warning and a non-zero
   exit code.
@@ -114,6 +118,11 @@ Modules under `src/ena_bulk_webincli/`; tests mirror them under `tests/`.
   reports move to `<row folder>/previous-attempts/<seq>-<timestamp>/`
   with a `receipt.bulk-webincli.json` sidecar (service, account, alias;
   never the password), used to recover accessions on "Nothing to submit".
+- `backends/ena_portal.py`: the tool's only own request to ENA: the
+  public Portal API file report of an experiment (no credentials sent),
+  asked only after an "already exists" refusal on PRODUCTION. Tests inject
+  a fake `opener` / `lookup_runs`; the rule above about never contacting
+  ENA from tests and agent sessions still holds.
 - `synth.py`: synthetic amplicon FASTQ plus sheet.
 
 Pipeline: `cli` -> `workflow.lock_output` -> `prepare` -> `plan_run` ->

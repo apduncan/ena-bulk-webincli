@@ -8,6 +8,8 @@ from ena_bulk_webincli.core.ledger import carry_forward
 from ena_bulk_webincli.core.report import (
     RunInfo,
     format_duration,
+    not_sent_now,
+    not_sent_sentence,
     render_report,
     summarise,
     write_report,
@@ -393,3 +395,25 @@ def test_render_report_next_steps_for_warnings_on_success():
     lines = [line for line in steps.splitlines() if line.startswith("- ")]
     assert lines[0] == "- Read the **Attention** notes at the top first."
     assert len(lines) >= 2
+
+
+def test_report_counts_submitted_rows_not_sent_by_this_run():
+    """Submitted rows carrying a warning are counted out loud."""
+    results = [
+        _r("fresh", Status.SUBMITTED, row=2),
+        _r("old1", Status.SUBMITTED, row=3, warnings=["Found in ENA."]),
+        _r("old2", Status.SUBMITTED, row=4, warnings=["Found in ENA."]),
+        _r("changed", Status.SKIPPED, row=5, warnings=["Changed."]),
+    ]
+    assert not_sent_now(results) == 2
+    text = render_report(_info(), results)
+    assert "**2 submitted rows were NOT sent by this run" in text
+    assert text.index("## Summary") < text.index("NOT sent by this run")
+
+
+def test_report_without_such_rows_says_nothing_about_them():
+    """The notice appears only when there is something to flag."""
+    results = [_r("fresh", Status.SUBMITTED, row=2)]
+    assert not_sent_now(results) == 0
+    assert "NOT sent by this run" not in render_report(_info(), results)
+    assert not_sent_sentence(1).startswith("1 submitted row was NOT sent")
