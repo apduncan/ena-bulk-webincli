@@ -2014,13 +2014,15 @@ def test_task_timeout(fake_webin, webin_settings, tmp_path, mode, retryable):
     assert result.status is Status.FAILED
     assert result.retryable is retryable
     assert result.errors[0].startswith(
-        "Webin-CLI did not finish within 0.5 s and was stopped"
+        "Webin-CLI did not finish within the time limit of 0.5 s and "
+        "was stopped"
     )
     if mode is Mode.SUBMIT:
         assert UNKNOWN in result.errors[0]
     else:
         assert result.errors == [
-            "Webin-CLI did not finish within 0.5 s and was stopped."
+            "Webin-CLI did not finish within the time limit of 0.5 s "
+            "and was stopped."
         ]
     assert "(timeout)" in result.log_path.read_text()
     marker = task.output_dir / ".fake-started"

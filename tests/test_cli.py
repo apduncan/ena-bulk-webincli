@@ -516,7 +516,8 @@ def test_cli_explicit_jar(runner, env, tmp_path, monkeypatch):
         ["--java-mem", "lots"],
         ["--jobs", "0"],
         ["--retries", "1"],
-        ["--timeout", "10"],
+        ["--timeout", "0"],
+        ["--timeout", "soon"],
         ["--resume"],
     ],
 )
@@ -590,6 +591,68 @@ def test_cli_interrupt_writes_reports_and_exits_130(
     assert result.stdout.index("Webin portal") < result.stdout.index(
         "Then run the same command again to carry on"
     )
+
+
+def test_cli_no_time_limit_by_default(runner, env, tmp_path, monkeypatch):
+    """Without --timeout Webin-CLI is given no time limit."""
+    seen = []
+    real = cli.WebinCliSettings
+
+    def settings(**kwargs):
+        seen.append(kwargs["timeout"])
+        return real(**kwargs)
+
+    monkeypatch.setattr(cli, "WebinCliSettings", settings)
+    sheet = make_sheet(tmp_path, ["a"])
+    result = run(runner, "submit", sheet, "--test", "-o", tmp_path / "o")
+    assert result.exit_code == 0, result.output
+    assert seen == [None]
+    assert "--timeout" not in result.stderr
+
+
+@pytest.mark.slow
+def test_cli_submit_timeout_stops_row_with_unknown_state(
+    runner, env, tmp_path
+):
+    """A submit over the limit is stopped once, flagged and not retried."""
+    env.set_scenarios({"hang": "hang"})
+    sheet = make_sheet(tmp_path, ["hang", "fine"])
+    out = tmp_path / "out"
+    result = run(
+        runner, "submit", sheet, "--test", "-o", out, "--timeout", "0.1"
+    )
+    assert result.exit_code == 1, result.output
+    assert "--timeout 0.1: a row still running after 0.1 minutes" in (
+        " ".join(result.stderr.split())
+    )
+    assert ledger_statuses(out) == {
+        "hang": Status.FAILED,
+        "fine": Status.SUBMITTED,
+    }
+    record = ledger_record(out, "hang")
+    assert record.attempts == 1
+    assert "within the time limit of 6 s" in record.errors[0]
+    assert "whether ENA received the submission is unknown" in record.errors[0]
+    assert "Submission state unknown" in result.stdout
+    hung = [c for c in runs(env) if "hang" in " ".join(c["argv"])]
+    assert len(hung) == 1 and hung[0]["killed"] is True
+
+
+def test_cli_validate_timeout_gives_no_submit_warning(runner, env, tmp_path):
+    """The unknown-state warning is about submit only."""
+    sheet = make_sheet(tmp_path, ["a"])
+    result = run(
+        runner,
+        "validate",
+        sheet,
+        "--test",
+        "-o",
+        tmp_path / "o",
+        "--timeout",
+        "5",
+    )
+    assert result.exit_code == 0, result.output
+    assert "--timeout" not in result.stderr
 
 
 def test_cli_sigterm_exits_143(runner, env, tmp_path, monkeypatch):
@@ -1274,8 +1337,13 @@ def test_cli_help_is_simple(runner):
     assert main.index("check") < main.index("Setup and testing")
     assert main.index("Setup and testing") < main.index("fetch-jar")
     submit = run(runner, "submit", "--help").stdout
-    for gone in ("--retries", "--timeout", "--resume", "--rerun"):
+    for gone in ("--retries", "--resume", "--rerun"):
         assert gone not in submit
+    assert submit.index("Advanced") < submit.index("--timeout")
+    flat = " ".join(submit.replace("│", " ").split())
+    assert "Off unless given" in flat
+    assert "may or may not have reached ENA" in flat
+    assert "checked in the Webin portal" in flat
     assert submit.index("--jobs") < submit.index("Advanced")
     assert submit.index("Advanced") < submit.index("--java-mem")
     assert "same --out" in submit

@@ -310,6 +310,32 @@ Start with 4 (on a cluster node, try 8), allow at least `--jobs` ×
 throttle you); the tool warns otherwise. The maintainers have not measured
 scaling against the real ENA service, so these are starting points.
 
+### A row that never finishes
+
+Rows have no time limit. Occasionally Webin-CLI waits for an answer from
+ENA that never comes, and holds its slot until you press Ctrl-C (the
+record and report are still written, and the next run carries on).
+
+For unattended runs (a cluster job, overnight) `--timeout MINUTES` stops
+any row whose Webin-CLI has run that long. It is off unless you give it,
+because it has real drawbacks for `submit`:
+
+- **The row's state is unknown.** Stopping Webin-CLI does not cancel the
+  request at ENA, which may still register the row, but the accessions
+  never reach the tool. The row is reported as "Submission state unknown"
+  and you must look it up in the Webin portal yourself.
+- **It is never sent again automatically**, since a second send of
+  something ENA accepted would be refused or duplicated. Every timeout
+  therefore ends in a manual check.
+- **The clock covers the upload too.** A limit shorter than your largest
+  row's upload on a slow day stops rows that were working, and the upload
+  starts from the beginning next time.
+- **No value suits every row**: choose one well above the slowest row you
+  expect (several times its normal duration), not one tuned to the usual
+  case.
+
+For `validate` a timeout is harmless: the row is simply tried once more.
+
 On Slurm, set the credentials in your shell first; `sbatch` passes your
 environment to the job by default, so the password is never in a script.
 The compute node must be able to reach ENA.
@@ -350,7 +376,7 @@ submit synthetic data to PRODUCTION.
 | `-j`, `--jobs N` | validate, submit | 4 | Rows run at the same time |
 
 Advanced options (`--java-mem`, `--center-name`, `--ascp`, `--jar`,
-`--new-record`), `synth` and `fetch-jar`, all sheet columns and the record
+`--timeout`, `--new-record`), `synth` and `fetch-jar`, all sheet columns and the record
 format are described in [docs/reference.md](docs/reference.md) and in
 `bulk-webincli COMMAND --help`.
 

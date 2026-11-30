@@ -184,6 +184,24 @@ Jar = Annotated[
 ]
 
 
+Timeout = Annotated[
+    float | None,
+    typer.Option(
+        "--timeout",
+        metavar="MINUTES",
+        min=0.1,
+        help=(
+            "Stop a row when its Webin-CLI has run this many minutes, "
+            "upload included. Off unless given. For unattended runs "
+            "only: a row stopped during submit may or may not have "
+            "reached ENA, is never sent again automatically, and must "
+            "be checked in the Webin portal; too short a limit also "
+            "stops large uploads that were working."
+        ),
+        show_default=False,
+        rich_help_panel=ADVANCED,
+    ),
+]
 NewRecord = Annotated[
     bool,
     typer.Option(
@@ -212,6 +230,8 @@ class _RunOptions:
         jar: Explicit jar, or None.
         rerun: Validate again rows validated before.
         new_record: Submit into a new record despite a sibling record.
+        timeout: Minutes after which a row is stopped; None for no
+            limit.
     """
 
     sheet: Path
@@ -224,6 +244,7 @@ class _RunOptions:
     jar: Path | None
     rerun: bool = False
     new_record: bool = False
+    timeout: float | None = None
 
 
 # ---------------------------------------------------------------------------
@@ -316,6 +337,7 @@ def validate(
     center_name: CenterName = None,
     ascp: Ascp = False,
     jar: Jar = None,
+    timeout: Timeout = None,
 ) -> None:
     """Have ENA validate every row with Webin-CLI; submits nothing.
 
@@ -337,6 +359,7 @@ def validate(
             ascp,
             jar,
             rerun,
+            timeout=timeout,
         ),
     )
 
@@ -368,6 +391,7 @@ def submit(
     ascp: Ascp = False,
     jar: Jar = None,
     new_record: NewRecord = False,
+    timeout: Timeout = None,
 ) -> None:
     """Submit every row to ENA with Webin-CLI.
 
@@ -398,6 +422,7 @@ def submit(
             ascp,
             jar,
             new_record=new_record,
+            timeout=timeout,
         ),
     )
 
@@ -640,6 +665,7 @@ def _backend(
         ascp=options.ascp,
         pass_fds=pass_fds,
         lookup_runs=experiment_runs,
+        timeout=None if options.timeout is None else options.timeout * 60,
     )
     return settings, jar_version(jar, JAVA)
 
@@ -734,6 +760,14 @@ def _run(mode: Mode, environment: Environment, options: _RunOptions) -> None:
     ui = Ui()
     for warning in workflow.resource_warnings(options.jobs, options.java_mem):
         ui.warning(warning)
+    if options.timeout is not None and mode is Mode.SUBMIT:
+        ui.warning(
+            f"--timeout {options.timeout:g}: a row still running after "
+            f"{options.timeout:g} minutes (upload included) is stopped. "
+            "Whether ENA received a row stopped this way is unknown; it "
+            "is not sent again automatically, so check it in the Webin "
+            "portal."
+        )
     with interrupt_on_termination() as signals:
         try:
             root = workflow.output_dir(options.sheet, options.out)

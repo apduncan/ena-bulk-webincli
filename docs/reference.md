@@ -41,6 +41,7 @@ PRODUCTION service unless `--test` is given. `submit` needs exactly one of
 | `--center-name NAME` | | Advanced. Center name; for broker accounts only |
 | `--ascp` | off | Advanced. Upload with Aspera instead of FTP; `ascp` must be on `PATH` (not included in the container images) |
 | `--jar FILE` | | Advanced. Webin-CLI jar to use instead of the one from `fetch-jar` |
+| `--timeout MINUTES` | no limit | Advanced. Stop a row whose Webin-CLI has run this long, upload included. A row stopped during `submit` may or may not have reached ENA, is never sent again automatically and must be checked in the Webin portal; see [the README](../README.md#a-row-that-never-finishes) |
 | `--new-record` | off | Advanced, `submit` only. Start a new record in `--out` even though a folder next to it records submissions of rows with the same names |
 
 ### `fetch-jar`

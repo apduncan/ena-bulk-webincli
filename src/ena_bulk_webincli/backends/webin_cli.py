@@ -2091,14 +2091,16 @@ class WebinCliTask:
             FAILED; retryable only for validation, since a submission
             may have reached ENA.
         """
+        seconds = self.settings.timeout or 0.0
+        limit = f"{seconds:g} s" if seconds < 60 else f"{seconds / 60:g} min"
         message = (
-            f"Webin-CLI did not finish within {self.settings.timeout:g} s "
+            f"Webin-CLI did not finish within the time limit of {limit} "
             "and was stopped."
         )
         if self.mode is Mode.SUBMIT:
             message = (
-                f"Webin-CLI did not finish within "
-                f"{self.settings.timeout:g} s and was stopped while "
+                f"Webin-CLI did not finish within the time limit of "
+                f"{limit} and was stopped while "
                 "submitting; whether ENA received the submission is "
                 "unknown. " + self._portal_hint()
             )
