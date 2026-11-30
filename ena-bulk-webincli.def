@@ -19,7 +19,7 @@ From: {{ IMAGE }}
 %arguments
     BOOTSTRAP=docker
     # x-release-please-start-version
-    IMAGE=ghcr.io/apduncan/ena-bulk-webincli:0.1.0
+    IMAGE=ghcr.io/apduncan/ena-bulk-webincli:0.2.0
     # x-release-please-end
 
 %labels
