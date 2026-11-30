@@ -60,6 +60,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+import typer.rich_utils
 
 from ena_bulk_webincli.backends.webin_cli import WebinCliSettings
 from ena_bulk_webincli.config import Credentials, Environment
@@ -74,11 +75,17 @@ def _isolate_environment(
     tmp_path_factory: pytest.TempPathFactory,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Hide the real jar cache and credentials from every test."""
+    """Hide the real jar cache, credentials and CI colours from tests."""
     cache = tmp_path_factory.mktemp("xdg-cache")
     monkeypatch.setenv("XDG_CACHE_HOME", str(cache))
     for name in ("WEBIN_CLI_JAR", "WEBIN_USERNAME", "WEBIN_PASSWORD"):
         monkeypatch.delenv(name, raising=False)
+    # typer forces coloured help and errors on GitHub Actions (decided
+    # when it is imported), which would look like escape sequences
+    # leaking from a sheet or from Webin-CLI.
+    for name in ("GITHUB_ACTIONS", "FORCE_COLOR", "PY_COLORS"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setattr(typer.rich_utils, "FORCE_TERMINAL", None)
 
 
 @dataclass
