@@ -36,7 +36,8 @@ From: {{ IMAGE }}
     from the environment and are never passed on the command line:
 
         export WEBIN_USERNAME=Webin-XXXXX
-        read -rs WEBIN_PASSWORD && export WEBIN_PASSWORD
+        printf 'Webin password: '; read -rs WEBIN_PASSWORD; echo
+        export WEBIN_PASSWORD
         apptainer run ena-bulk-webincli.sif validate sheet.tsv --test
 
     Show all commands with:
