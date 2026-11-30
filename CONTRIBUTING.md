@@ -214,28 +214,21 @@ The pinned Webin-CLI version is changed by hand in a normal PR (usually
 
 ## Repository settings (admin, one-off)
 
-- **Actions** are disabled on new forks. Enable them on the **Actions** tab
-  of the fork.
-- **Settings → Actions → General → Workflow permissions**: enable "Allow
-  GitHub Actions to create and approve pull requests" (needed by
-  release-please).
-- **Settings → General → Pull Requests**: allow squash merging only, with
-  the default commit message set to "Pull request title"; enable
-  "Automatically delete head branches".
+Already set on this repository: Actions enabled and allowed to create pull
+requests (for release-please), squash merging only, issues enabled, and
+the container image public. Still to do:
+
+- **Settings → General → Pull Requests**: set the default squash commit
+  message to "Pull request title" (it is "Commit or pull request title"
+  now, so a one-commit PR would take the commit's message instead), and
+  enable "Automatically delete head branches".
 - **Settings → Rules → Rulesets** (requires a paid GitHub plan for private
   repositories): protect `master`, require a pull request, and require the
   `lint`, `test`, `docker` and `conventional-title` checks.
-- **Settings → General → Features → Issues**: enable (forks have issues
-  off); the Webin-CLI release watch needs somewhere to open its issue.
 - **Settings → Advanced Security → Dependabot version updates**: enable
   (off by default on forks) so `.github/dependabot.yml` takes effect.
 - **Scheduled workflows** are disabled on forks until enabled on the
   **Actions** tab, and GitHub pauses them after 60 days without repository
   activity.
-- **Container image visibility**: after the first release has pushed the
-  image, open the `ena-bulk-webincli` package (on the repository page under
-  **Packages**, or in your profile's **Packages** tab), choose **Package
-  settings → Change visibility** and make it **Public**, so users can pull
-  it without logging in.
 - Release PRs are opened by the Actions bot, so CI does not run on them.
   This is fine, because they only change the version and changelog.
