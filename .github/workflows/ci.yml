@@ -1,0 +1,96 @@
+name: CI
+
+# Nothing here contacts ENA: tests run with sockets disabled and the
+# container smoke test runs with networking turned off.
+on:
+  pull_request:
+  push:
+    branches: [master]
+
+permissions:
+  contents: read
+
+# Cancel superseded runs on the same branch/PR to save Actions minutes
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v10.4.0
+        with:
+          enable-cache: true
+      - name: Ruff lint
+        run: uv run --locked ruff check --output-format=github .
+      - name: Ruff format
+        run: uv run --locked ruff format --check .
+      # release-please bumps both; this catches a hand edit to either
+      - name: Apptainer definition matches the package version
+        run: |
+          version="$(uv version --short)"
+          if ! grep -qF "ena-bulk-webincli:${version}" ena-bulk-webincli.def
+          then
+            echo "::error file=ena-bulk-webincli.def::IMAGE tag is not ${version}"
+            exit 1
+          fi
+
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.12"]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v10.4.0
+        with:
+          enable-cache: true
+          python-version: ${{ matrix.python-version }}
+      - name: Install
+        run: uv sync --locked
+      # The full suite, including tests marked slow
+      - name: Test
+        run: >-
+          uv run pytest --cov
+          --cov-report=term
+          "--cov-report=markdown-append:$GITHUB_STEP_SUMMARY"
+
+  docker:
+    runs-on: ubuntu-latest
+    env:
+      IMAGE: ena-bulk-webincli:ci
+    steps:
+      - uses: actions/checkout@v7
+      - uses: docker/setup-buildx-action@v4
+      - name: Build image
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          load: true
+          tags: ${{ env.IMAGE }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+      # All offline (--network none): the CLI starts, and the image's Java
+      # runs the pinned Webin-CLI jar, as root and as an arbitrary user on
+      # a read-only root filesystem (as under Apptainer).
+      - name: Smoke test
+        run: |
+          set -euo pipefail
+          webin_version="$(sed -n 's/^ARG WEBIN_CLI_VERSION=//p' Dockerfile)"
+          test -n "$webin_version"
+          docker run --rm --network none "$IMAGE" --help
+          for user in 0:0 12345:12345; do
+            echo "::group::Webin-CLI -version as ${user}"
+            out="$(docker run --rm --network none --read-only \
+              --user "$user" --entrypoint java "$IMAGE" \
+              -jar /opt/webin-cli/webin-cli.jar -version 2>&1)"
+            echo "$out" | grep -v ' |-' || true
+            echo "::endgroup::"
+            if ! grep -qxF "$webin_version" <<<"$out"; then
+              echo "::error::Webin-CLI ${webin_version} not reported as ${user}"
+              exit 1
+            fi
+          done

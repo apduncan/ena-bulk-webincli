@@ -1,0 +1,11 @@
+# Allow-list: the image needs only the package metadata, the lockfile and
+# the source. Everything else (.git, .venv, caches, tests, webin-runs,
+# synthetic reads, jars, .sif files) stays out of the build context.
+*
+!pyproject.toml
+!uv.lock
+!README.md
+!LICENSE
+!src/
+**/__pycache__
+**/*.py[cod]

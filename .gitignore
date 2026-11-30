@@ -1,1 +1,30 @@
+# PyCharm / JetBrains IDE config
 .idea/
+
+# Python bytecode
+__pycache__/
+*.py[cod]
+
+# Virtual environments
+.venv/
+
+# Tool caches and coverage
+.pytest_cache/
+.ruff_cache/
+.coverage
+.coverage.*
+htmlcov/
+coverage.xml
+
+# Build artefacts
+build/
+dist/
+*.egg-info/
+
+# Tool outputs and data
+webin-runs/
+*.jar
+*.sif
+*.fastq.gz
+*.fq.gz
+.DS_Store

@@ -1,0 +1,2 @@
+study_accession	sample_accession	experiment_name	sequencing_platform	sequencing_instrument	library_name	library_source	library_selection	library_strategy	library_description	library_construction_protocol	insert_size	uploaded file 1	uploaded file 2
+PRJEB00000	SAMEA0000000	soil_16S_sample_1	ILLUMINA	Illumina MiSeq	soil_16S_library_1	METAGENOMIC	PCR	AMPLICON	16S rRNA gene V4 region amplicons, 2x250 bp paired-end	515F/806R primers, Illumina two-step PCR	300	soil_16S_sample_1_R1.fastq.gz	soil_16S_sample_1_R2.fastq.gz

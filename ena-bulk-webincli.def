@@ -1,25 +1,54 @@
-Bootstrap: docker
-From: ubuntu:18.04
+Bootstrap: {{ BOOTSTRAP }}
+From: {{ IMAGE }}
 
+# Apptainer/Singularity image for ena-bulk-webincli.
+#
+# This wraps the published Docker image rather than repeating its build
+# steps, so Python, Java and the pinned, checksum-verified Webin-CLI jar
+# are exactly those in the Docker image and cannot drift apart. The
+# version below is bumped by release-please.
+#
+# Build from the published image (needs Apptainer >= 1.2):
+#   apptainer build ena-bulk-webincli.sif ena-bulk-webincli.def
+# Build from an image in the local Docker daemon:
+#   docker build -t ena-bulk-webincli:dev .
+#   apptainer build --build-arg BOOTSTRAP=docker-daemon \
+#       --build-arg IMAGE=ena-bulk-webincli:dev \
+#       ena-bulk-webincli.sif ena-bulk-webincli.def
 
-%files
-    bulk_webincli.py bulk_webincli.py
+%arguments
+    BOOTSTRAP=docker
+    # x-release-please-start-version
+    IMAGE=ghcr.io/apduncan/ena-bulk-webincli:0.1.0
+    # x-release-please-end
 
-%post
-    # Install packages
-    apt update && apt install -y curl wget default-jre && apt --assume-yes install python3.6
-    apt-get install -y python3-pandas && apt-get install -y python3-joblib
+%labels
+    org.opencontainers.image.title ena-bulk-webincli
+    org.opencontainers.image.source https://github.com/apduncan/ena-bulk-webincli
+    org.opencontainers.image.licenses Apache-2.0
 
-    # Install script and software dependencies
-    echo "Downloading latest Webin-CLI..."
-    curl -s https://api.github.com/repos/enasequence/webin-cli/releases/latest | grep "browser_download_url" | cut -d : -f 2,3 | tr -d \" | wget -qi -
-    mv webin-cli-* webin-cli.jar
-    echo "Downloading latest Webin-CLI... [COMPLETE]"
-    chmod 554 bulk_webincli.py && chmod 554 webin-cli.jar
+%help
+    Bulk validation and submission of sequencing reads to ENA with
+    Webin-CLI. Python, Java and a pinned Webin-CLI jar are included.
 
-# Set working directory to volume where data is housed
-# WORKDIR /data
+    Run from the directory holding the sheet and read files (Apptainer
+    binds the current directory and $HOME by default). Credentials come
+    from the environment and are never passed on the command line:
+
+        export WEBIN_USERNAME=Webin-XXXXX
+        printf 'Webin password: '; read -rs WEBIN_PASSWORD; echo
+        export WEBIN_PASSWORD
+        apptainer run ena-bulk-webincli.sif validate sheet.tsv --test
+
+    Show all commands with:
+        apptainer run ena-bulk-webincli.sif --help
+
+%test
+    # Offline checks only: nothing here contacts ENA
+    command -v bulk-webincli
+    python -c "import ena_bulk_webincli"
+    java -version
+    test -r "$WEBIN_CLI_JAR"
 
 %runscript
-    echo "Arguments received: $*"
-    exec python3 /bulk_webincli.py "$@"
+    exec bulk-webincli "$@"

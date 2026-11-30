@@ -1,0 +1,82 @@
+[project]
+name = "ena-bulk-webincli"
+version = "0.1.0"
+description = "Bulk validation and submission of sequencing reads to ENA using Webin-CLI"
+readme = "README.md"
+license = "Apache-2.0"
+license-files = ["LICENSE"]
+authors = [
+    { name = "Nadim Rahman" },
+    { name = "Colman O'Cathail" },
+    { name = "Anthony Duncan" },
+]
+requires-python = ">=3.12"
+dependencies = [
+    "openpyxl>=3.1",
+    "rich>=13.7",
+    "typer>=0.12",
+]
+
+[project.scripts]
+bulk-webincli = "ena_bulk_webincli.cli:app"
+
+[project.urls]
+Repository = "https://github.com/apduncan/ena-bulk-webincli"
+
+[dependency-groups]
+dev = [
+    "pre-commit>=4.0",
+    "pytest>=8.2.1",
+    "pytest-cov>=6.0",
+    "pytest-socket>=0.7",
+    "pytest-xdist>=3.6",
+    "ruff>=0.14",
+]
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.ruff]
+line-length = 79
+target-version = "py312"
+src = ["src", "tests"]
+
+[tool.ruff.format]
+quote-style = "double"
+docstring-code-format = true
+
+[tool.ruff.lint]
+# E/W: pycodestyle (PEP 8), F: pyflakes, I: isort, N: pep8-naming,
+# D: pydocstyle, UP: pyupgrade, B: bugbear, SIM: simplify,
+# S: bandit security checks, PTH: use pathlib
+select = ["E", "W", "F", "I", "N", "D", "UP", "B", "SIM", "S", "PTH"]
+# S603: subprocess calls are always argument lists built by this package
+ignore = ["S603"]
+
+[tool.ruff.lint.pydocstyle]
+convention = "google"
+
+[tool.ruff.lint.isort]
+known-first-party = ["ena_bulk_webincli"]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/**" = ["D", "S"]
+"scripts/**" = ["S"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+# Sockets are disabled so no test can ever contact ENA (or anything else)
+addopts = "-ra --strict-markers --disable-socket --allow-unix-socket"
+markers = [
+    "slow: takes more than a couple of seconds; skipped by the pre-commit hook",
+]
+
+[tool.coverage.run]
+source = ["ena_bulk_webincli"]
+branch = true
+
+[tool.coverage.report]
+show_missing = true
+skip_covered = true
+fail_under = 85
