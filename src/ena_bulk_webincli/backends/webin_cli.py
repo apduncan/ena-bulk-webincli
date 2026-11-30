@@ -129,6 +129,15 @@ _JVM_ERROR_RE = re.compile(
     r"|Could not reserve enough space|Invalid maximum heap size"
     r"|Invalid initial heap size)"
 )
+_SAMPLE_MISSING_RE = re.compile(
+    r"Sample\.getTaxId\(\)\W+because\W+sample\W+is null"
+)
+"""Webin-CLI 11.0.0's failure when its sample lookup finds nothing.
+
+``SampleService.getSample`` uses the looked-up sample without checking
+that there is one, so an unknown ``SAMPLE`` ends as an internal error
+(exit code 1) with this NullPointerException text.
+"""
 _EXIT_MEANINGS = {
     1: "Webin-CLI internal error (exit code 1); usually temporary, "
     "worth retrying",
@@ -1197,6 +1206,51 @@ class WebinCliTask:
             "this row again."
         )
 
+    def _manifest_value(self, field: str) -> str | None:
+        """Read one field back from this task's manifest.
+
+        Args:
+            field: Manifest field name, e.g. ``SAMPLE``.
+
+        Returns:
+            The field's value, or None if the manifest cannot be read
+            or lacks the field.
+        """
+        try:
+            text = self.manifest.read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError):
+            return None
+        for line in text.splitlines():
+            name, _, value = line.partition("\t")
+            if name.strip().upper() == field and value.strip():
+                return value.strip()
+        return None
+
+    def _sample_missing(self) -> str:
+        """Explain Webin-CLI's crash on a sample it could not find.
+
+        Returns:
+            What most likely happened and what to do about it.
+        """
+        environment = self.settings.environment
+        service = environment.name
+        sample = self._manifest_value("SAMPLE")
+        message = (
+            f"Webin-CLI could not find sample {sample or 'of this row'} "
+            f"on the ENA {service} service (it stops with the internal "
+            "error below instead of saying so). Check the accession, and "
+            "that the sample was registered with this Webin account "
+            f"({_PORTALS[environment]})."
+        )
+        if environment is Environment.TEST:
+            message += (
+                " The TEST service only knows samples registered on it, "
+                "or copied to it from PRODUCTION some time after they "
+                "were registered there: validate against PRODUCTION "
+                "(without --test), or register the sample on TEST."
+            )
+        return message
+
     def _result(
         self,
         status: Status,
@@ -1804,12 +1858,17 @@ class WebinCliTask:
         if not errors:
             tail = [_clean(x) for x in capture.tail]
             errors = [_exit_meaning(code), *tail[-_TAIL_LINES:]]
+        retryable = code not in (2, 3)
+        if any(_SAMPLE_MISSING_RE.search(error) for error in errors):
+            # The same lookup fails the same way again.
+            errors = [self._sample_missing(), *errors]
+            retryable = False
         return self._result(
             Status.FAILED,
             start,
             errors=_dedupe_and_cap(errors, capture.dropped),
             notes=notes,
-            retryable=code not in (2, 3),
+            retryable=retryable,
         )
 
     def _timed_out(self, notes: list[str], start: float) -> TaskResult:

@@ -1,5 +1,6 @@
 """Tests for the Webin-CLI backend, run against the fake ``java``."""
 
+import dataclasses
 import errno
 import hashlib
 import http.client
@@ -1217,6 +1218,73 @@ def test_task_system_error_is_retryable(fake_webin, webin_settings, tmp_path):
     assert result.status is Status.FAILED
     assert result.retryable is True
     assert result.errors == ["ENA is down"]
+
+
+SAMPLE_NULL = (
+    "Failed to initialise validator. Cannot invoke "
+    '"uk.ac.ebi.ena.webin.cli.validator.reference.Sample.getTaxId()" '
+    'because "sample" is null'
+)
+
+
+def test_task_unknown_sample_is_explained(
+    fake_webin, webin_settings, tmp_path
+):
+    """Webin-CLI's crash on an unknown sample names the sample."""
+    fake_webin.set_scenarios(
+        {"s1": {"outcome": "system_error", "message": SAMPLE_NULL}}
+    )
+    task = make_task(fake_webin, webin_settings, tmp_path, "s1")
+    sample = task._manifest_value("SAMPLE")
+    result = task.run()
+    assert result.status is Status.FAILED
+    assert result.retryable is False
+    assert sample
+    assert (
+        f"could not find sample {sample} on the ENA TEST" in result.errors[0]
+    )
+    assert "without --test" in result.errors[0]
+    assert "wwwdev.ebi.ac.uk" in result.errors[0]
+    assert result.errors[1] == SAMPLE_NULL
+
+
+def test_task_unknown_sample_on_production(
+    fake_webin, webin_settings, tmp_path
+):
+    """On production the advice does not mention the TEST copy."""
+    fake_webin.set_scenarios(
+        {"s1": {"outcome": "system_error", "message": SAMPLE_NULL}}
+    )
+    settings = dataclasses.replace(
+        webin_settings, environment=Environment.PRODUCTION
+    )
+    result = make_task(fake_webin, settings, tmp_path, "s1").run()
+    assert result.retryable is False
+    assert "on the ENA PRODUCTION service" in result.errors[0]
+    assert "--test" not in result.errors[0]
+    assert "wwwdev" not in result.errors[0]
+
+
+def test_task_unknown_sample_without_manifest_value(
+    fake_webin, webin_settings, tmp_path
+):
+    """The explanation still appears if the manifest cannot be read back."""
+    fake_webin.set_scenarios(
+        {"s1": {"outcome": "system_error", "message": SAMPLE_NULL}}
+    )
+    task = make_task(fake_webin, webin_settings, tmp_path, "s1")
+    task._manifest_value = lambda field: None
+    result = task.run()
+    assert "could not find sample of this row on" in result.errors[0]
+
+
+def test_manifest_value(fake_webin, webin_settings, tmp_path):
+    """Fields are read back by name; missing ones and files give None."""
+    task = make_task(fake_webin, webin_settings, tmp_path, "s1")
+    assert task._manifest_value("NAME") == "s1"
+    assert task._manifest_value("NO_SUCH_FIELD") is None
+    task.manifest.unlink()
+    assert task._manifest_value("NAME") is None
 
 
 def test_task_user_error(fake_webin, webin_settings, tmp_path):
