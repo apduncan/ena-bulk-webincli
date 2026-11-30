@@ -1,0 +1,25 @@
+name: Webin-CLI release watch
+
+# Webin-CLI is pinned by version and checksum, which Dependabot cannot
+# track. Once a week this compares the pin with the newest release of
+# enasequence/webin-cli on GitHub and keeps ONE open issue up to date
+# while the project is behind. It only talks to GitHub, never to ENA.
+on:
+  schedule:
+    - cron: "17 6 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  issues: write
+
+jobs:
+  watch:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Compare the pinned Webin-CLI with the latest release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: python3 scripts/watch_webin_cli.py

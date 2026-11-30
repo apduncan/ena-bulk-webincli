@@ -1,0 +1,14 @@
+version: 2
+updates:
+  # Python packages in pyproject.toml and uv.lock. One grouped PR a week;
+  # the "build" prefix keeps the PR title a Conventional Commit.
+  - package-ecosystem: "uv"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+    commit-message:
+      prefix: "build"
+    groups:
+      python:
+        patterns:
+          - "*"
